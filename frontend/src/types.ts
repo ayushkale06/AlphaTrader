@@ -474,3 +474,58 @@ export interface QuantStatsTearSheetResponse {
   profit_factor: number;
   monthly_matrix: MonthlyReturnItem[];
 }
+
+export interface ConfluenceItem {
+  symbol: string;
+  price: string;
+  change_pct: number;
+  regime: string;
+  signal_direction: string;
+  confidence: number;
+  strategies_long: string[];
+  mtf?: {
+    m5: 'UP' | 'DOWN';
+    m15: 'UP' | 'DOWN';
+    h1: 'UP' | 'DOWN';
+  };
+  ema_9: number | null;
+  ema_21: number | null;
+  ema_50: number | null;
+  rsi_14: number | null;
+  macd_hist: number | null;
+  adx: number | null;
+  atr_14: number | null;
+  vwap: number | null;
+  suggested_sl: string;
+  suggested_tp: string;
+  rr_ratio: string;
+  action: 'BUY_SIGNAL' | 'EXIT_SIGNAL' | 'HOLD' | 'AVOID' | 'WARMUP';
+  reason: string;
+  gates?: {
+    trend_ok: boolean;
+    confluence_ok: boolean;
+    momentum_ok: boolean;
+    candle_ok: boolean;
+    news_ok: boolean;
+    replay_ok?: boolean;
+    orb_breakout?: boolean;
+    p_target?: number;
+    p_stop?: number;
+    news_note?: string;
+  };
+  updated_at: string;
+}
+
+export interface ConfluenceResponse {
+  items: ConfluenceItem[];
+  count: number;
+}
+
+export interface TaxSummary {
+  fills_count: number;
+  total_stt: string;
+  total_exchange: string;
+  total_gst: string;
+  total_stamp: string;
+  total_fees: string;
+}

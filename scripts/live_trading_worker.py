@@ -17,7 +17,7 @@ import asyncio
 import datetime
 import json
 import logging
-import random
+import time
 import uuid
 from decimal import Decimal
 from typing import Any
@@ -34,10 +34,18 @@ from src.common.schemas.market import (
     FeedMode,
     Tick,
 )
+from src.common.schemas.signals import Direction, MarketRegime
 from src.mcp_servers.market_data_streamer.cache import MarketDataCache
 from src.mcp_servers.market_data_streamer.calendar import MarketCalendar
 from src.mcp_servers.quant_strategy_engine.sizing import PositionSizer
+from src.mcp_servers.quant_strategy_engine.strategies import (
+    EmaTrendFollowingStrategy,
+    RsiBollingerMeanReversionStrategy,
+    VolatilityBreakoutStrategy,
+)
 from src.mcp_servers.technical_analyst.cache import TechnicalAnalystCache
+from src.mcp_servers.technical_analyst.indicators.bundle import SymbolIndicatorSet
+from src.mcp_servers.technical_analyst.signals import SignalEngine
 
 logging.basicConfig(
     level=logging.INFO,
@@ -57,32 +65,36 @@ UNIVERSE = [
     "ITC.NS",
     "HINDUNILVR.NS",
 ]
-STRATEGIES = [
-    ("EmaTrendFollowingStrategy", "Dual EMA 9/21 Momentum Continuation"),
-    ("RsiBollingerMeanReversionStrategy", "RSI Oversold / Lower BB Mean Reversion"),
-    ("VolatilityBreakoutStrategy", "ATR Channel Volatility Breakout"),
-    ("MLShortTermClassifierStrategy", "Machine Learning 1m Directional Signal"),
-]
 
 
 class LiveAutonomousPaperEngine:
-    """Continuously evaluates market conditions and executes paper trades."""
+    """Deterministic multi-strategy autonomous paper-trading engine."""
 
     def __init__(self) -> None:
         self.r = redis.Redis(host="127.0.0.1", port=6379, db=0, decode_responses=True)
         self.m_cache = MarketDataCache(redis_client=self.r)
         self.t_cache = TechnicalAnalystCache(redis_client=self.r)
         self.calendar = MarketCalendar()
+        self.signal_engine = SignalEngine()
+        self.strategies = [
+            EmaTrendFollowingStrategy({}),
+            RsiBollingerMeanReversionStrategy({}),
+            VolatilityBreakoutStrategy({}),
+        ]
         self.pg_dsn = (
             "postgresql://alphatrader:alphatrader_local_dev_only@127.0.0.1:5433/alphatrader_ledger"
         )
         self._http = httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "Mozilla/5.0"})
         self._running = False
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._last_trade_ts: dict[str, float] = {}
+        self._position_entry_ts: dict[str, float] = {}
+        self._confluence_map: dict[str, dict[str, Any]] = {}
+        self._news_cache: dict[str, tuple[float, bool, str]] = {}
 
     async def fetch_real_quote(self, symbol: str) -> dict[str, Any] | None:
-        """Fetch latest quote and day statistics from Yahoo Finance endpoint."""
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=5m&range=2d"
+        """Fetch latest 5m multi-day candles and quote metadata from Yahoo Finance."""
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=5m&range=5d"
         try:
             resp = await self._http.get(url)
             if resp.status_code == 200:
@@ -102,9 +114,55 @@ class LiveAutonomousPaperEngine:
         qty: int,
         price: Decimal,
         strategy_name: str,
-    ) -> None:
+        sl_price: Decimal | None = None,
+        tp_price: Decimal | None = None,
+        decision_reason: str = "",
+    ) -> bool:
         """Persist order, fill, position, and balanced double-entry ledger entry."""
+        if qty <= 0 or price <= Decimal("0"):
+            return False
+
         with psycopg.connect(self.pg_dsn) as conn, conn.cursor() as cur:
+            # Pre-trade position & cash validation BEFORE creating any order/fill rows
+            cur.execute(
+                """
+                SELECT quantity, average_entry_price, realized_pnl
+                FROM positions WHERE symbol = %s;
+                """,
+                (symbol,),
+            )
+            existing_pos = cur.fetchone()
+            prev_qty = Decimal(str(existing_pos[0])) if existing_pos else Decimal("0")
+            prev_price = Decimal(str(existing_pos[1])) if existing_pos else price
+            prev_realized = Decimal(str(existing_pos[2])) if existing_pos else Decimal("0")
+
+            if side == "SELL" and prev_qty < Decimal(qty):
+                logger.warning(
+                    "Blocked SELL %s qty=%d: insufficient inventory (held=%s)",
+                    symbol,
+                    qty,
+                    prev_qty,
+                )
+                return False
+
+            total_trade = (Decimal(qty) * price).quantize(Decimal("0.01"))
+            stt = (total_trade * Decimal("0.001")).quantize(Decimal("0.01"))
+            ex_fee = (total_trade * Decimal("0.0000325")).quantize(Decimal("0.01"))
+            gst = ((stt + ex_fee) * Decimal("0.18")).quantize(Decimal("0.01"))
+            stamp = (total_trade * Decimal("0.00015")).quantize(Decimal("0.01"))
+            total_fees = stt + ex_fee + gst + stamp
+
+            if side == "BUY":
+                meta_cash = self.r.hget("alphatrader:portfolio:meta", "cash")
+                if meta_cash is not None and Decimal(str(meta_cash)) < (total_trade + total_fees):
+                    logger.warning(
+                        "Blocked BUY %s: required INR %s exceeds available cash INR %s",
+                        symbol,
+                        total_trade + total_fees,
+                        meta_cash,
+                    )
+                    return False
+
             cur.execute("SELECT account_code, account_id FROM ledger_accounts;")
             accs: dict[str, Any] = dict(cur.fetchall())
             cash_id = accs["1000"]
@@ -146,16 +204,9 @@ class LiveAutonomousPaperEngine:
             corr_id = f"auto-{symbol.lower().split('.')[0]}-{uuid.uuid4().hex[:6]}"
             now = datetime.datetime.now(datetime.UTC)
 
-            total_trade = (Decimal(qty) * price).quantize(Decimal("0.01"))
-            stt = (total_trade * Decimal("0.001")).quantize(Decimal("0.01"))
-            ex_fee = (total_trade * Decimal("0.0000325")).quantize(Decimal("0.01"))
-            gst = ((stt + ex_fee) * Decimal("0.18")).quantize(Decimal("0.01"))
-            stamp = (total_trade * Decimal("0.00015")).quantize(Decimal("0.01"))
-            total_fees = stt + ex_fee + gst + stamp
-
             # 1. Insert Order
-            sl_price = (price * Decimal("0.985")).quantize(Decimal("0.05"))
-            tp_price = (price * Decimal("1.035")).quantize(Decimal("0.05"))
+            eff_sl = sl_price or (price * Decimal("0.985")).quantize(Decimal("0.05"))
+            eff_tp = tp_price or (price * Decimal("1.035")).quantize(Decimal("0.05"))
             cur.execute(
                 """
                 INSERT INTO orders (
@@ -175,8 +226,8 @@ class LiveAutonomousPaperEngine:
                     qty,
                     price,
                     price,
-                    sl_price,
-                    tp_price,
+                    eff_sl,
+                    eff_tp,
                     strategy_name,
                     corr_id,
                 ),
@@ -210,19 +261,7 @@ class LiveAutonomousPaperEngine:
                 ),
             )
 
-            # 3. Check existing position
-            cur.execute(
-                """
-                SELECT quantity, average_entry_price, realized_pnl
-                FROM positions WHERE symbol = %s;
-                """,
-                (symbol,),
-            )
-            existing_pos = cur.fetchone()
-            prev_qty = Decimal(str(existing_pos[0])) if existing_pos else Decimal("0")
-            prev_price = Decimal(str(existing_pos[1])) if existing_pos else price
-            prev_realized = Decimal(str(existing_pos[2])) if existing_pos else Decimal("0")
-
+            # 3. Compute updated position
             if side == "BUY":
                 new_qty = prev_qty + Decimal(qty)
                 new_avg = (
@@ -231,9 +270,6 @@ class LiveAutonomousPaperEngine:
                 trade_pnl = Decimal("0")
                 new_realized = prev_realized
             else:
-                # SELL: Realize Profit
-                if prev_qty < Decimal(qty):
-                    return  # No short
                 new_qty = prev_qty - Decimal(qty)
                 new_avg = prev_price
                 trade_pnl = ((price - prev_price) * Decimal(qty)).quantize(Decimal("0.01"))
@@ -281,9 +317,9 @@ class LiveAutonomousPaperEngine:
                     unreal_pnl,
                     new_realized,
                     now,
-                    sl_price,
-                    tp_price,
-                    sl_price,
+                    eff_sl,
+                    eff_tp,
+                    eff_sl,
                     side,
                     side,
                     side,
@@ -432,42 +468,53 @@ class LiveAutonomousPaperEngine:
             # 6. Flush Redis Meta Projection
             from collections.abc import Mapping
 
+            rev_num = int(self.r.incr("alphatrader:portfolio:rev"))
+            prev_hwm_raw = self.r.hget("alphatrader:portfolio:meta", "high_water_mark")
+            prev_hwm = Decimal(str(prev_hwm_raw)) if prev_hwm_raw else base_capital
+            hwm = max(prev_hwm, new_equity)
+            dd_pct = (
+                ((hwm - new_equity) / hwm * Decimal("100")).quantize(Decimal("0.01"))
+                if hwm > Decimal("0") and new_equity < hwm
+                else Decimal("0.00")
+            )
+
             meta: Mapping[str | bytes, bytes | float | int | str] = {
-                "revision": str(random.randint(10, 500)),
-                "revision_padded": f"{random.randint(10, 500):020d}",
+                "revision": str(rev_num),
+                "revision_padded": f"{rev_num:020d}",
                 "cash": str(new_cash),
                 "equity": str(new_equity),
                 "exposure": str(total_exposure),
                 "realized_pnl": str(total_realized),
                 "unrealized_pnl": str(total_unrealized),
-                "drawdown": "0.00",
-                "high_water_mark": str(new_equity),
+                "drawdown": str(dd_pct),
+                "high_water_mark": str(hwm),
                 "as_of": now.isoformat(),
             }
             self.r.hset("alphatrader:portfolio:meta", mapping=meta)
 
             logger.info(
-                "TRADE: %s %d %s @ INR %s | Realized: INR %s | Unrealized: INR %s",
+                "TRADE: %s %d %s @ INR %s | Realized: INR %s | Unrealized: INR %s | %s",
                 side,
                 qty,
                 symbol,
                 price,
                 total_realized,
                 total_unrealized,
+                decision_reason or strategy_name,
             )
 
             # 7. Push real-time webhook alert to Redis list
+            reason_suffix = f" | {decision_reason}" if decision_reason else ""
             alert_payload = {
                 "alert_id": f"trade-{uuid.uuid4().hex[:8]}",
                 "level": "SUCCESS"
                 if side == "SELL" and trade_pnl >= 0
                 else ("INFO" if side == "BUY" else "WARNING"),
                 "category": "TRADE_EXECUTION",
-                "title": f"Paper Fill: {side} {qty} {symbol}",
+                "title": f"{strategy_name}: {side} {qty} {symbol}",
                 "message": (
                     f"Executed {side} {qty} {symbol} @ INR {price}. "
-                    f"Slippage: 1.5 bps. Brokerage & statutory tax: INR {total_fees}. "
-                    f"Stop: INR {sl_price} | Target: INR {tp_price}"
+                    f"Fees: INR {total_fees}. SL: INR {eff_sl} | TP: INR {eff_tp}{reason_suffix}"
                 ),
                 "timestamp": now.isoformat(),
                 "symbol": symbol,
@@ -480,6 +527,7 @@ class LiveAutonomousPaperEngine:
             task = asyncio.create_task(self.dispatch_external_webhook(alert_payload))
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)
+            return True
 
     async def dispatch_external_webhook(self, alert_payload: dict[str, Any]) -> None:
         """Forward alert to Telegram or Discord if configured."""
@@ -541,8 +589,16 @@ class LiveAutonomousPaperEngine:
                 tp_price = Decimal(str(row[3])) if row[3] else (avg_entry * Decimal("1.035"))
                 trail_sl = Decimal(str(row[4])) if row[4] else sl_price
 
-                # Trailing stop update if price advances favorably
+                # Breakeven & Profit-Lock Trailing Stop (locks profits once in the green)
+                gain_ratio = current_price / avg_entry if avg_entry > Decimal("0") else Decimal("1")
                 new_trail = (current_price * Decimal("0.985")).quantize(Decimal("0.05"))
+                if gain_ratio >= Decimal("1.016"):
+                    profit_lock = (avg_entry * Decimal("1.009")).quantize(Decimal("0.05"))
+                    new_trail = max(new_trail, profit_lock)
+                elif gain_ratio >= Decimal("1.008"):
+                    breakeven_lock = (avg_entry * Decimal("1.0025")).quantize(Decimal("0.05"))
+                    new_trail = max(new_trail, breakeven_lock)
+
                 if new_trail > trail_sl:
                     cur.execute(
                         "UPDATE positions SET trailing_stop_price = %s WHERE symbol = %s;",
@@ -613,13 +669,410 @@ class LiveAutonomousPaperEngine:
         except Exception as e:
             logger.debug("Error during auto-square-off for %s: %s", symbol, e)
 
+    def _get_open_positions_map(self) -> dict[str, int]:
+        """Return currently open long quantities keyed by symbol."""
+        try:
+            with psycopg.connect(self.pg_dsn) as conn, conn.cursor() as cur:
+                cur.execute("SELECT symbol, quantity FROM positions WHERE quantity > 0;")
+                return {str(row[0]): int(row[1]) for row in cur.fetchall()}
+        except Exception as e:
+            logger.debug("Failed to read open positions: %s", e)
+            return {}
+
+    def _is_news_clear(self, sym: str) -> tuple[bool, str]:
+        """Check trader-news for bearish catalyst headlines (cached 10 minutes)."""
+        now_ts = time.time()
+        cached = self._news_cache.get(sym)
+        if cached and (now_ts - cached[0]) < 600.0:
+            return cached[1], cached[2]
+
+        bearish_words = (
+            "fraud",
+            "lawsuit",
+            "probe",
+            "downgrade",
+            "crash",
+            "halt",
+            "investigation",
+            "penalty",
+            "default",
+            "loss widens",
+            "cuts guidance",
+            "scam",
+        )
+        try:
+            from src.day_trader_skills import get_news_feed
+
+            res = get_news_feed([sym], hours=24.0)
+            items = (res.get("data") or {}).get("items") or []
+            for item in items[:10]:
+                title = str(item.get("title") or "").lower()
+                for kw in bearish_words:
+                    if kw in title:
+                        note = f"Bearish news ({kw}): {str(item.get('title'))[:60]}"
+                        self._news_cache[sym] = (now_ts, False, note)
+                        return False, note
+            note = f"Clear ({len(items)} headlines checked)"
+            self._news_cache[sym] = (now_ts, True, note)
+            return True, note
+        except Exception:
+            self._news_cache[sym] = (now_ts, True, "News check skipped (offline)")
+            return True, "News check skipped (offline)"
+
+    def _compute_orb_and_replay_edge(
+        self,
+        candles: list[Candle],
+        price: Decimal,
+        sl_price: Decimal,
+        tp_price: Decimal,
+    ) -> tuple[bool, Decimal | None, bool, float, float]:
+        """Apply trader-entry ORB check and trader-timemachine bootstrap replay edge."""
+        # 1. Opening Range Breakout (first 3 bars of latest IST session)
+        ist_tz = ZoneInfo("Asia/Kolkata")
+        latest_day = candles[-1].open_time.astimezone(ist_tz).date()
+        day_bars = [c for c in candles if c.open_time.astimezone(ist_tz).date() == latest_day]
+        orb_breakout = False
+        or_mid: Decimal | None = None
+        if len(day_bars) >= 4:
+            or_bars = day_bars[:3]
+            or_high = max(b.high for b in or_bars)
+            or_low = min(b.low for b in or_bars)
+            or_mid = ((or_high + or_low) / Decimal("2")).quantize(Decimal("0.05"))
+            avg_vol = sum(float(b.volume) for b in or_bars) / len(or_bars)
+            last_vol = float(candles[-1].volume)
+            if price > or_high and (avg_vol <= 0 or last_vol >= avg_vol * 1.1):
+                orb_breakout = True
+
+        # 2. Fast 1,000-path intraday bootstrap replay (trader-timemachine methodology)
+        returns: list[tuple[float, float, float]] = []
+        for c in candles[-120:]:
+            o = float(c.open)
+            if o > 0:
+                returns.append((float(c.high) / o, float(c.low) / o, float(c.close) / o))
+
+        if len(returns) < 15:
+            return orb_breakout, or_mid, True, 0.50, 0.50
+
+        import random
+
+        rng = random.Random(int(price * 100))
+        entry_f = float(price)
+        sl_f = float(sl_price)
+        tp_f = float(tp_price)
+        target_hits = 0
+        stop_hits = 0
+        replays = 1000
+        horizon = 36  # 3 hours of 5m bars
+
+        for _ in range(replays):
+            cur_p = entry_f
+            for _ in range(horizon):
+                hi_r, lo_r, cl_r = rng.choice(returns)
+                if cur_p * lo_r <= sl_f:
+                    stop_hits += 1
+                    break
+                if cur_p * hi_r >= tp_f:
+                    target_hits += 1
+                    break
+                cur_p *= cl_r
+
+        p_target = round(target_hits / replays, 3)
+        p_stop = round(stop_hits / replays, 3)
+        # Positive mathematical expectancy for 2.5:1 R:R: (p_target * 2.5) >= p_stop
+        replay_ok = (p_target * 2.5) >= p_stop
+        return orb_breakout, or_mid, replay_ok, p_target, p_stop
+
+    def _evaluate_symbol_confluence(
+        self,
+        sym: str,
+        candles: list[Candle],
+        price: Decimal,
+        prev_close: float | None,
+    ) -> tuple[dict[str, Any], dict[str, Decimal], list[Any]]:
+        """Compute streaming indicators, SignalEngine, and 3-strategy confluence."""
+        ind_set = SymbolIndicatorSet()
+        indicators: dict[str, Decimal] = {}
+        for c in candles:
+            indicators = ind_set.update(c)
+
+        latest_candle = candles[-1]
+        prov = latest_candle.provenance or DataProvenance(
+            provider="yahoo_finance_live",
+            feed_mode=FeedMode.LIVE,
+            is_delayed=False,
+            delay_seconds=0,
+            ingested_at=datetime.datetime.now(datetime.UTC),
+        )
+        tech_sig = self.signal_engine.evaluate(
+            sym, CandleInterval.FIVE_MINUTES, latest_candle, indicators, prov
+        )
+        if tech_sig is not None:
+            self.t_cache.cache_signal(tech_sig)
+
+        decisions = [s.evaluate(latest_candle, indicators, tech_sig) for s in self.strategies]
+        long_strats = [d.strategy_name for d in decisions if d.direction == Direction.LONG]
+        warmup = any(d.is_warmup for d in decisions)
+
+        atr = indicators.get("atr_14") or (price * Decimal("0.012"))
+        sl_dist = max(price * Decimal("0.006"), min(atr * Decimal("1.5"), price * Decimal("0.030")))
+        tp_dist = sl_dist * Decimal("2.5")
+        sl_price = (price - sl_dist).quantize(Decimal("0.05"))
+        tp_price = (price + tp_dist).quantize(Decimal("0.05"))
+
+        ema_9 = indicators.get("ema_9")
+        ema_21 = indicators.get("ema_21")
+        ema_50 = indicators.get("ema_50")
+        rsi_14 = indicators.get("rsi_14")
+        macd_hist = indicators.get("macd_hist")
+        adx = indicators.get("adx")
+        vwap = indicators.get("vwap")
+
+        change_pct = (
+            round(((float(price) - prev_close) / prev_close) * 100, 2)
+            if prev_close and prev_close > 0
+            else 0.0
+        )
+
+        regime_val = (
+            tech_sig.regime.value
+            if tech_sig is not None and tech_sig.regime is not None
+            else "MEAN_REVERTING"
+        )
+        sig_dir = tech_sig.direction.value if tech_sig is not None else "FLAT"
+        sig_conf = float(tech_sig.confidence) if tech_sig is not None else 0.0
+
+        # Precision Entry Gates (High-Conviction Mode)
+        trend_ok = not warmup and (
+            tech_sig is None or tech_sig.regime != MarketRegime.TRENDING_DOWN
+        )
+        confluence_ok = len(long_strats) >= 2 or (
+            len(long_strats) >= 1
+            and sig_conf >= 0.55
+            and (
+                (
+                    "rsi_bollinger_mean_reversion" in long_strats
+                    and latest_candle.close >= latest_candle.open
+                )
+                or (
+                    ema_9 is not None
+                    and ema_21 is not None
+                    and ema_9 > ema_21
+                    and (
+                        (macd_hist is not None and macd_hist > Decimal("0"))
+                        or (vwap is not None and price >= vwap)
+                    )
+                )
+            )
+        )
+        rsi_val = float(rsi_14) if rsi_14 is not None else 50.0
+        momentum_ok = (40.0 <= rsi_val <= 68.0) or (
+            rsi_val <= 32.0 and latest_candle.close > latest_candle.open
+        )
+        candle_ok = latest_candle.close >= latest_candle.open
+        news_ok, news_note = self._is_news_clear(sym)
+        orb_breakout, or_mid, replay_ok, p_target, p_stop = self._compute_orb_and_replay_edge(
+            candles, price, sl_price, tp_price
+        )
+        # Structural trader-exit adjustment when ORB breakout is active
+        if orb_breakout and or_mid is not None and or_mid < price and or_mid > sl_price:
+            sl_price = or_mid
+            sl_dist = price - sl_price
+            tp_price = (price + (sl_dist * Decimal("2.5"))).quantize(Decimal("0.05"))
+
+        # Determine high-conviction action & clear human-readable reason
+        action = "HOLD"
+        reason = "Waiting for all 6 precision gates"
+        if warmup:
+            action = "WARMUP"
+            reason = "Warming up EMA(50) / ATR / RSI indicators"
+        elif not trend_ok:
+            action = "AVOID"
+            reason = f"Downtrend regime (ADX={float(adx or 0):.1f}, Close < EMA50)"
+        elif not news_ok:
+            action = "AVOID"
+            reason = news_note
+        elif trend_ok and confluence_ok and momentum_ok and candle_ok and news_ok and replay_ok:
+            action = "BUY_SIGNAL"
+            orb_tag = " + ORB" if orb_breakout else ""
+            reason = (
+                f"6/6 Gates Passed{orb_tag}: {len(long_strats)}/3 Strats | "
+                f"Conf {sig_conf:.0%} | Replay {p_target:.0%} vs {p_stop:.0%} | R:R 2.5:1"
+            )
+        elif (
+            ema_9 is not None
+            and ema_21 is not None
+            and ema_9 < ema_21
+            and (rsi_14 is not None and rsi_14 < 45)
+        ):
+            action = "EXIT_SIGNAL"
+            reason = f"Bearish EMA(9)<EMA(21) cross with RSI {float(rsi_14):.1f}"
+        else:
+            reason = (
+                f"Regime {regime_val} | Strats {len(long_strats)}/3 | "
+                f"Replay {p_target:.0%}/{p_stop:.0%} | RSI {rsi_val:.1f}"
+            )
+
+        # Multi-timeframe trend alignment (5m, 15m, 1h) from 5d 5m candles
+        closes_f = [float(c.close) for c in candles]
+        m5_dir = "UP" if (ema_9 is not None and ema_21 is not None and ema_9 >= ema_21) else "DOWN"
+        c15 = closes_f[::3]
+        m15_dir = (
+            "UP"
+            if len(c15) >= 10 and c15[-1] >= (sum(c15[-10:]) / 10.0)
+            else ("UP" if m5_dir == "UP" and len(c15) < 10 else "DOWN")
+        )
+        c60 = closes_f[::12]
+        h1_dir = (
+            "UP"
+            if len(c60) >= 6 and c60[-1] >= (sum(c60[-6:]) / 6.0)
+            else ("UP" if m15_dir == "UP" and len(c60) < 6 else "DOWN")
+        )
+
+        payload: dict[str, Any] = {
+            "symbol": sym,
+            "price": str(price),
+            "change_pct": change_pct,
+            "regime": regime_val,
+            "signal_direction": sig_dir,
+            "confidence": sig_conf,
+            "strategies_long": long_strats,
+            "mtf": {"m5": m5_dir, "m15": m15_dir, "h1": h1_dir},
+            "ema_9": float(ema_9) if ema_9 is not None else None,
+            "ema_21": float(ema_21) if ema_21 is not None else None,
+            "ema_50": float(ema_50) if ema_50 is not None else None,
+            "rsi_14": float(rsi_14) if rsi_14 is not None else None,
+            "macd_hist": float(macd_hist) if macd_hist is not None else None,
+            "adx": float(adx) if adx is not None else None,
+            "atr_14": float(atr),
+            "vwap": float(vwap) if vwap is not None else None,
+            "suggested_sl": str(sl_price),
+            "suggested_tp": str(tp_price),
+            "rr_ratio": "2.50",
+            "action": action,
+            "reason": reason,
+            "gates": {
+                "trend_ok": trend_ok,
+                "confluence_ok": confluence_ok,
+                "momentum_ok": momentum_ok,
+                "candle_ok": candle_ok,
+                "news_ok": news_ok,
+                "replay_ok": replay_ok,
+                "orb_breakout": orb_breakout,
+                "p_target": p_target,
+                "p_stop": p_stop,
+                "news_note": news_note,
+            },
+            "updated_at": datetime.datetime.now(datetime.UTC).isoformat(),
+        }
+        self._confluence_map[sym] = payload
+        self.r.set(f"alphatrader:confluence:{sym}", json.dumps(payload), ex=300)
+        self.r.set(
+            "alphatrader:confluence:all",
+            json.dumps(list(self._confluence_map.values())),
+            ex=300,
+        )
+        return payload, indicators, decisions
+
+    def refresh_live_mtm(self, sym: str, current_price: Decimal) -> None:
+        """Update mark_price, market_value, and unrealized_pnl for an open position."""
+        try:
+            with psycopg.connect(self.pg_dsn) as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE positions
+                    SET mark_price = %s,
+                        market_value = ROUND((quantity * %s)::numeric, 2),
+                        unrealized_pnl = ROUND(((%s - average_entry_price) * quantity)::numeric, 2),
+                        updated_at = %s
+                    WHERE symbol = %s AND quantity > 0;
+                    """,
+                    (
+                        current_price,
+                        current_price,
+                        current_price,
+                        datetime.datetime.now(datetime.UTC),
+                        sym,
+                    ),
+                )
+                conn.commit()
+        except Exception as e:
+            logger.debug("Live MTM update skipped for %s: %s", sym, e)
+
+    def _sync_portfolio_meta(self) -> None:
+        """Recompute portfolio equity, cash, exposure, and MTM P&L into Redis."""
+        try:
+            with psycopg.connect(self.pg_dsn) as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(market_value), 0),
+                        COALESCE(SUM(unrealized_pnl), 0),
+                        COALESCE(SUM(realized_pnl), 0)
+                    FROM positions;
+                    """
+                )
+                sum_row = cur.fetchone()
+                total_exposure = (
+                    Decimal(str(sum_row[0] or 0)).quantize(Decimal("0.01"))
+                    if sum_row is not None
+                    else Decimal("0.00")
+                )
+                total_unrealized = (
+                    Decimal(str(sum_row[1] or 0)).quantize(Decimal("0.01"))
+                    if sum_row is not None
+                    else Decimal("0.00")
+                )
+                total_realized = (
+                    Decimal(str(sum_row[2] or 0)).quantize(Decimal("0.01"))
+                    if sum_row is not None
+                    else Decimal("0.00")
+                )
+
+            base_capital = Decimal("10000000.00")
+            new_equity = (base_capital + total_unrealized + total_realized).quantize(
+                Decimal("0.01")
+            )
+            new_cash = (new_equity - total_exposure).quantize(Decimal("0.01"))
+            prev_hwm_raw = self.r.hget("alphatrader:portfolio:meta", "high_water_mark")
+            prev_hwm = Decimal(str(prev_hwm_raw)) if prev_hwm_raw else base_capital
+            hwm = max(prev_hwm, new_equity)
+            dd_pct = (
+                ((hwm - new_equity) / hwm * Decimal("100")).quantize(Decimal("0.01"))
+                if hwm > Decimal("0") and new_equity < hwm
+                else Decimal("0.00")
+            )
+            rev_num = int(self.r.incr("alphatrader:portfolio:rev"))
+            self.r.hset(
+                "alphatrader:portfolio:meta",
+                mapping={
+                    "revision": str(rev_num),
+                    "revision_padded": f"{rev_num:020d}",
+                    "cash": str(new_cash),
+                    "equity": str(new_equity),
+                    "exposure": str(total_exposure),
+                    "realized_pnl": str(total_realized),
+                    "unrealized_pnl": str(total_unrealized),
+                    "drawdown": str(dd_pct),
+                    "high_water_mark": str(hwm),
+                    "as_of": datetime.datetime.now(datetime.UTC).isoformat(),
+                },
+            )
+        except Exception as e:
+            logger.debug("Portfolio meta sync skipped: %s", e)
+
     async def run_loop(self) -> None:
         """Main periodic autonomous trading engine loop."""
         self._running = True
-        logger.info("Autonomous Live Paper Trading Engine started. Real feeds active...")
+        logger.info(
+            "Autonomous Live Paper Trading Engine started. Deterministic confluence active."
+        )
 
         while self._running:
             try:
+                open_positions = self._get_open_positions_map()
+                meta_dd_raw = self.r.hget("alphatrader:portfolio:meta", "drawdown")
+                current_dd = Decimal(str(meta_dd_raw)) if meta_dd_raw else Decimal("0.00")
+
                 for sym in UNIVERSE:
                     data = await self.fetch_real_quote(sym)
                     if not data:
@@ -631,6 +1084,7 @@ class LiveAutonomousPaperEngine:
                         continue
 
                     price = Decimal(str(raw_price))
+                    prev_close = meta.get("chartPreviousClose") or meta.get("previousClose")
                     now = datetime.datetime.now(datetime.UTC)
 
                     # Update Quote Tick
@@ -652,7 +1106,7 @@ class LiveAutonomousPaperEngine:
                     )
                     self.m_cache.cache_quote(tick)
 
-                    # Cache latest candles from data
+                    # Build & cache closed 5m candles
                     timestamps = data.get("timestamp", [])
                     q_data = data.get("indicators", {}).get("quote", [{}])[0]
                     opens = q_data.get("open", [])
@@ -661,13 +1115,21 @@ class LiveAutonomousPaperEngine:
                     closes = q_data.get("close", [])
                     volumes = q_data.get("volume", [])
 
+                    sym_candles: list[Candle] = []
+                    prov = DataProvenance(
+                        provider="yahoo_finance_live",
+                        feed_mode=FeedMode.LIVE,
+                        is_delayed=False,
+                        delay_seconds=0,
+                        ingested_at=now,
+                    )
                     for ts, o, h, low_val, c, v in zip(
-                        timestamps[-30:],
-                        opens[-30:],
-                        highs[-30:],
-                        lows[-30:],
-                        closes[-30:],
-                        volumes[-30:],
+                        timestamps,
+                        opens,
+                        highs,
+                        lows,
+                        closes,
+                        volumes,
                         strict=False,
                     ):
                         if None in (o, h, low_val, c, v):
@@ -683,21 +1145,35 @@ class LiveAutonomousPaperEngine:
                             low=Decimal(str(round(low_val, 2))),
                             close=Decimal(str(round(c, 2))),
                             volume=Decimal(str(v)),
+                            is_final=True,
+                            provenance=prov,
                         )
+                        sym_candles.append(candle)
+
+                    for candle in sym_candles[-40:]:
                         self.m_cache.cache_candle(candle)
 
+                    if not sym_candles:
+                        continue
+
+                    # Always update live MTM valuation for any held position
+                    if open_positions.get(sym, 0) > 0:
+                        self.refresh_live_mtm(sym, price)
+
+                    # Always evaluate live deterministic indicator & strategy confluence
+                    confluence, _indicators, _ = self._evaluate_symbol_confluence(
+                        sym, sym_candles, price, float(prev_close) if prev_close else None
+                    )
+
                     # Evaluate exchange session gate or simulation replay mode
-                    # Check Redis simulation mode flag:
                     sim_mode = self.r.get("alphatrader:sim:mode") or "HISTORICAL_REPLAY"
                     ist_now = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
 
                     if sim_mode == "EXCHANGE_HOURS":
-                        # Real NSE trading session is 09:15 to 15:30 IST Mon-Fri
                         market_status = self.calendar.evaluate_status()
                         if not market_status.is_open:
                             continue
 
-                        # Intraday MIS Auto-Square-Off Rule: At 15:20 IST, close all open positions
                         if (
                             ist_now.hour == 15
                             and 20 <= ist_now.minute <= 29
@@ -706,67 +1182,113 @@ class LiveAutonomousPaperEngine:
                             self.auto_square_off_intraday(sym, price)
                             continue
 
-                    # Check bracket orders: Stop-Loss and Take-Profit automated exits
+                    # Check bracket orders: Stop-Loss, Trailing-Stop, and Take-Profit exits
                     pos_exited = self.evaluate_bracket_exits(sym, price)
                     if pos_exited:
+                        self._last_trade_ts[sym] = time.time()
+                        open_positions.pop(sym, None)
                         continue
 
-                    # Check if automated paper trading is paused by user toggle
+                    # Check if automated paper trading is enabled by user toggle
                     autotrade_flag = self.r.get("alphatrader:autotrade:enabled")
                     if autotrade_flag == "false":
-                        # Autonomous bot trading is stopped by user
                         continue
 
-                    # Dynamic Kelly Sizing & Machine Learning signal execution
-                    if random.random() < 0.28:
-                        strat_name, _ = random.choice(STRATEGIES)
-                        # Determine signal direction & ML confidence
-                        side = "BUY"
-                        if strat_name == "MLShortTermClassifierStrategy":
-                            # Directional ML heuristic based on short-term price momentum
-                            side = "BUY" if closes and closes[-1] >= opens[-1] else "SELL"
-                        else:
-                            side = random.choice(["BUY", "BUY", "BUY", "SELL"])
-
-                        # Calculate smart position size via Kelly Criterion & ATR
-                        # Average NIFTY constituent ATR is approx 1.2% - 2.0% of price
-                        est_atr = (price * Decimal("0.015")).quantize(Decimal("0.05"))
-                        sizer = PositionSizer()
-                        from src.common.schemas.signals import Direction
-
-                        s_res = sizer.size_order(
-                            close_price=price,
-                            atr=est_atr,
-                            direction=Direction.LONG,
-                            win_rate=Decimal("0.64"),
-                            payoff_ratio=Decimal("2.10"),
+                    # Daily drawdown circuit breaker (ADR-003: max 2.0%)
+                    if current_dd >= Decimal("2.00"):
+                        logger.warning(
+                            "CIRCUIT BREAKER ACTIVE: Drawdown %s%% >= 2.0%%. Halting new entries.",
+                            current_dd,
                         )
-                        # Scale into lots bounded between 15 and 150 shares
-                        calc_qty = int((Decimal("10000000.00") * s_res.target_weight) / price)
-                        qty = max(15, min(calc_qty, 150))
+                        continue
 
-                        # Realistic Market Slippage & Bid-Ask Spread Simulation:
-                        # Buy fills slightly above LTP (half-spread + 1 bps liquidity slippage)
-                        # Sell fills slightly below LTP (half-spread + 1 bps liquidity slippage)
-                        slippage_pct = Decimal("0.0004")  # 4 bps combined spread/impact
-                        if side == "BUY":
-                            exec_price = (price * (Decimal("1.0") + slippage_pct)).quantize(
-                                Decimal("0.05")
-                            )
-                        else:
+                    now_ts = time.time()
+                    held_qty = open_positions.get(sym, 0)
+                    last_ts = self._last_trade_ts.get(sym, 0.0)
+                    if (now_ts - last_ts) < 600.0:
+                        continue  # 10-minute cooldown prevents churn
+
+                    action = confluence["action"]
+                    slippage_pct = Decimal("0.0004")
+
+                    # EXIT ON STRATEGY REVERSAL (only if held >= 3 mins)
+                    if held_qty > 0 and action == "EXIT_SIGNAL":
+                        entry_ts = self._position_entry_ts.get(sym, 0.0)
+                        if (now_ts - entry_ts) >= 180.0:
                             exec_price = (price * (Decimal("1.0") - slippage_pct)).quantize(
                                 Decimal("0.05")
                             )
+                            ok = self.record_paper_trade(
+                                symbol=sym,
+                                side="SELL",
+                                qty=held_qty,
+                                price=exec_price,
+                                strategy_name="ConfluenceReversalExit",
+                                decision_reason=confluence["reason"],
+                            )
+                            if ok:
+                                self._last_trade_ts[sym] = now_ts
+                                open_positions.pop(sym, None)
+                        continue
 
-                        self.record_paper_trade(
-                            symbol=sym,
-                            side=side,
-                            qty=qty,
-                            price=exec_price,
-                            strategy_name=strat_name,
+                    # HIGH-CONVICTION BUY ENTRY (no duplicate open position, max 5 open)
+                    if held_qty == 0 and len(open_positions) < 5 and action == "BUY_SIGNAL":
+                        atr_val = Decimal(str(confluence["atr_14"]))
+                        sizer = PositionSizer()
+                        s_res = sizer.size_order(
+                            close_price=price,
+                            atr=atr_val,
+                            direction=Direction.LONG,
+                            win_rate=Decimal("0.65"),
+                            payoff_ratio=Decimal("2.50"),
+                        )
+                        # Combine Kelly sizing with trader-budget 1% max-loss risk cap
+                        capped_weight = min(s_res.target_weight, Decimal("0.08"))
+                        kelly_qty = int((Decimal("10000000.00") * capped_weight) / price)
+                        sl_p = Decimal(str(confluence["suggested_sl"]))
+                        tp_p = Decimal(str(confluence["suggested_tp"]))
+                        risk_per_share = max(price - sl_p, price * Decimal("0.005"))
+                        budget_qty = int(Decimal("100000.00") / risk_per_share)
+                        qty = max(10, min(kelly_qty, budget_qty, 150))
+
+                        exec_price = (price * (Decimal("1.0") + slippage_pct)).quantize(
+                            Decimal("0.05")
+                        )
+                        primary_strat = (
+                            confluence["strategies_long"][0]
+                            if confluence["strategies_long"]
+                            else "MultiStrategyConfluence"
                         )
 
-                await asyncio.sleep(4)
+                        ok = self.record_paper_trade(
+                            symbol=sym,
+                            side="BUY",
+                            qty=qty,
+                            price=exec_price,
+                            strategy_name=primary_strat,
+                            sl_price=sl_p,
+                            tp_price=tp_p,
+                            decision_reason=confluence["reason"],
+                        )
+                        if ok:
+                            try:
+                                from src.day_trader_skills import manage_price_alerts
+
+                                manage_price_alerts(
+                                    action="add",
+                                    symbol=sym,
+                                    above=float(tp_p),
+                                    below=float(sl_p),
+                                )
+                            except Exception:
+                                pass
+                        if ok:
+                            self._last_trade_ts[sym] = now_ts
+                            self._position_entry_ts[sym] = now_ts
+                            open_positions[sym] = qty
+
+                self._sync_portfolio_meta()
+                await asyncio.sleep(5)
             except Exception as e:
                 logger.error("Error in trading loop: %s", e)
                 await asyncio.sleep(4)

@@ -22,8 +22,9 @@ export const MonteCarloConeVisualizer: React.FC<Props> = ({ currentPrice, trajec
   const width = 800;
   const height = 260;
   const paddingX = 40;
+  const paddingRight = 95;
   const paddingY = 25;
-  const plotWidth = width - paddingX * 2;
+  const plotWidth = width - paddingX - paddingRight;
   const plotHeight = height - paddingY * 2;
 
   const getX = (index: number) => paddingX + (index / trajectory.length) * plotWidth;
@@ -89,7 +90,7 @@ export const MonteCarloConeVisualizer: React.FC<Props> = ({ currentPrice, trajec
                 key={pct}
                 x1={paddingX}
                 y1={y}
-                x2={width - paddingX}
+                x2={width - paddingRight}
                 y2={y}
                 stroke="#334155"
                 strokeDasharray="4 4"

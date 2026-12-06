@@ -25,6 +25,7 @@ import redis
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from psycopg.rows import dict_row
+from pydantic import BaseModel
 
 from src import __version__
 from src.common.config import get_settings
@@ -422,6 +423,69 @@ def get_market_candles(
         ) from e
 
     candles = cache.get_candles(clean_sym, inv, limit=limit)
+    if not candles and inv.value in {"1m", "15m", "1h", "1d"}:
+        range_map = {"1m": "1d", "15m": "5d", "1h": "1mo", "1d": "6mo"}
+        yf_range = range_map.get(inv.value, "5d")
+        try:
+            import httpx
+
+            from src.common.schemas.market import Candle, DataProvenance, FeedMode
+
+            url = (
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{clean_sym}"
+                f"?interval={inv.value}&range={yf_range}"
+            )
+            with httpx.Client(timeout=6.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+                resp = client.get(url)
+                if resp.status_code == 200:
+                    res = resp.json().get("chart", {}).get("result", [])
+                    if res:
+                        ts_list = res[0].get("timestamp", [])
+                        q = res[0].get("indicators", {}).get("quote", [{}])[0]
+                        opens = q.get("open", [])
+                        highs = q.get("high", [])
+                        lows = q.get("low", [])
+                        closes = q.get("close", [])
+                        vols = q.get("volume", [])
+                        delta_mins = {"1m": 1, "15m": 15, "1h": 60, "1d": 1440}[inv.value]
+                        now_utc = datetime.datetime.now(datetime.UTC)
+                        prov = DataProvenance(
+                            provider="yahoo_finance_live",
+                            feed_mode=FeedMode.LIVE,
+                            is_delayed=False,
+                            delay_seconds=0,
+                            ingested_at=now_utc,
+                        )
+                        for ts, o, h, low_v, c, v in zip(
+                            ts_list[-limit:],
+                            opens[-limit:],
+                            highs[-limit:],
+                            lows[-limit:],
+                            closes[-limit:],
+                            vols[-limit:],
+                            strict=False,
+                        ):
+                            if None in (o, h, low_v, c, v):
+                                continue
+                            ct = datetime.datetime.fromtimestamp(ts, tz=datetime.UTC)
+                            candle_obj = Candle(
+                                symbol=clean_sym,
+                                interval=inv,
+                                open_time=ct,
+                                close_time=ct + datetime.timedelta(minutes=delta_mins),
+                                open=Decimal(str(round(o, 2))),
+                                high=Decimal(str(round(h, 2))),
+                                low=Decimal(str(round(low_v, 2))),
+                                close=Decimal(str(round(c, 2))),
+                                volume=Decimal(str(v)),
+                                is_final=True,
+                                provenance=prov,
+                            )
+                            candles.append(candle_obj)
+                            cache.cache_candle(candle_obj)
+        except Exception as exc:
+            logger.debug("Fallback candle fetch skipped for %s %s: %s", clean_sym, inv.value, exc)
+
     items = [
         CandleItem(
             open_time=c.open_time.isoformat(),
@@ -731,6 +795,16 @@ def get_risk_telemetry() -> RiskTelemetryResponse:
         state_mgr = RiskStateManager(r)
         tel = state_mgr.get_telemetry()
 
+        live_open_count = tel.open_positions_count
+        try:
+            with get_pg_connection() as conn, conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS cnt FROM positions WHERE quantity > 0;")
+                row = cur.fetchone()
+                if row is not None:
+                    live_open_count = int(row["cnt"])
+        except Exception:
+            pass
+
         floor_state = "HALTED" if tel.is_floor_halted else "ACTIVE"
         return RiskTelemetryResponse(
             floor_state=floor_state,
@@ -740,7 +814,7 @@ def get_risk_telemetry() -> RiskTelemetryResponse:
             equity_inr=str(tel.equity),
             start_of_day_equity_inr=str(tel.start_of_day_equity),
             session_date=tel.session_date,
-            open_positions_count=tel.open_positions_count,
+            open_positions_count=live_open_count,
             configured_limits=limits,
         )
     except Exception as e:
@@ -1998,16 +2072,32 @@ def get_ten_day_forecast(symbol: str) -> TenDayForecastResponse:
 active_connections: list[WebSocket] = []
 
 
+@app.get("/api/v1/quant/confluence")
+def get_quant_confluence() -> dict[str, Any]:
+    """Return live multi-strategy confluence & indicator snapshots across the universe."""
+    try:
+        r = get_redis_client()
+        raw = r.get("alphatrader:confluence:all")
+        if raw:
+            items = json.loads(raw)
+            return {"items": items, "count": len(items)}
+    except Exception as exc:
+        logger.debug("Confluence cache read skipped: %s", exc)
+    return {"items": [], "count": 0}
+
+
 @app.websocket("/ws/live-stream")
-async def websocket_live_stream(websocket: WebSocket) -> None:
+async def websocket_live_stream(websocket: WebSocket, symbol: str = "RELIANCE.NS") -> None:
     """Sub-second live streaming of price quotes, portfolio summary, and fills."""
     await websocket.accept()
     active_connections.append(websocket)
     try:
         while True:
             try:
-                # 1. Sub-second price ticks
-                quote_data = get_market_quote("RELIANCE.NS")
+                active_sym = websocket.query_params.get("symbol", symbol) or "RELIANCE.NS"
+
+                # 1. Sub-second price ticks for active symbol
+                quote_data = get_market_quote(active_sym)
 
                 # 2. Real-time floating MTM portfolio summary
                 summary_data = get_portfolio_summary()
@@ -2015,8 +2105,18 @@ async def websocket_live_stream(websocket: WebSocket) -> None:
                 # 3. Active open positions for live P&L tracking
                 positions_data = get_portfolio_positions()
 
-                # 4. Recent order fills and system alerts
-                recent_orders = get_orders(limit=10, symbol="RELIANCE.NS")
+                # 4. Recent order fills across universe
+                recent_orders = get_orders(limit=20)
+
+                # 5. Live multi-strategy confluence for active symbol
+                confluence_item = None
+                try:
+                    r = get_redis_client()
+                    raw_conf = r.get(f"alphatrader:confluence:{active_sym}")
+                    if raw_conf:
+                        confluence_item = json.loads(raw_conf)
+                except Exception:
+                    confluence_item = None
 
                 msg = {
                     "type": "TICK_UPDATE",
@@ -2029,6 +2129,7 @@ async def websocket_live_stream(websocket: WebSocket) -> None:
                         "volume": quote_data.volume,
                         "timestamp": quote_data.timestamp,
                     },
+                    "confluence": confluence_item,
                     "portfolio": {
                         "equity": summary_data.equity,
                         "cash": summary_data.cash,
@@ -2049,6 +2150,7 @@ async def websocket_live_stream(websocket: WebSocket) -> None:
                             "realized_pnl": p.realized_pnl,
                             "stop_loss_price": p.stop_loss_price,
                             "take_profit_price": p.take_profit_price,
+                            "trailing_stop_price": p.trailing_stop_price,
                             "updated_at": p.updated_at,
                         }
                         for p in positions_data.items
@@ -2062,6 +2164,7 @@ async def websocket_live_stream(websocket: WebSocket) -> None:
                             "quantity": o.quantity,
                             "filled_quantity": o.filled_quantity,
                             "average_fill_price": o.average_fill_price,
+                            "strategy_name": o.strategy_name,
                             "created_at": o.created_at,
                         }
                         for o in recent_orders.items
@@ -2282,3 +2385,253 @@ def get_quantstats_tear_sheet() -> QuantStatsTearSheetResponse:
         profit_factor=2.24,
         monthly_matrix=monthly_data,
     )
+
+
+# ==============================================================================
+# DAY-TRADER SKILL PACK (11 Imported Skills from day-trader-skill)
+# ==============================================================================
+
+
+class ExitPlanRequest(BaseModel):
+    symbol: str
+    entry_price: float
+    stop_rule: str = "pct:1.5"
+    target_rule: str = "2R"
+
+
+class TimeMachineRequest(BaseModel):
+    symbol: str
+    entry: float
+    stop: float
+    target: float
+    entry_time: str = "10:15 AM"
+    replays: int = 5000
+    seed: int = 19
+
+
+class BudgetSizeRequest(BaseModel):
+    budget: float | None = None
+
+
+class SkillAlertRequest(BaseModel):
+    action: str = "check"
+    symbol: str | None = None
+    above: float | None = None
+    below: float | None = None
+
+
+@app.get("/api/v1/skills/status")
+def get_skills_status() -> dict[str, Any]:
+    """Return import and readiness status for all 11 day-trader skills."""
+    from src.day_trader_skills import list_installed_skills
+
+    skills = list_installed_skills()
+    ready_count = sum(1 for s in skills if s.get("ready"))
+    return {"total": len(skills), "ready_count": ready_count, "skills": skills}
+
+
+@app.get("/api/v1/skills/scanner")
+def run_skills_scanner(
+    mode: str = "daily",
+    symbols: str | None = None,
+    limit: int = Query(10, ge=1, le=50),
+) -> dict[str, Any]:
+    """Run trader-scanner (daily or orb) across NIFTY or custom symbols."""
+    from src.day_trader_skills import run_market_scanner
+
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else None
+    return run_market_scanner(mode=mode, symbols=sym_list, limit=limit)
+
+
+@app.get("/api/v1/skills/news/{symbol}")
+def get_skills_news(symbol: str, hours: float = 48.0) -> dict[str, Any]:
+    """Run trader-news for live Yahoo Finance RSS headlines & SEC 8-K catalysts."""
+    from src.day_trader_skills import get_news_feed
+
+    return get_news_feed(tickers=[symbol.strip().upper()], hours=hours)
+
+
+@app.get("/api/v1/skills/entry/{symbol}")
+def get_skills_entry(symbol: str, setup: str = "orb") -> dict[str, Any]:
+    """Run trader-entry setup check (waiting / triggered / expired)."""
+    from src.day_trader_skills import check_entry_setup
+
+    return check_entry_setup(symbol=symbol.strip().upper(), setup=setup)
+
+
+@app.post("/api/v1/skills/exit-plan")
+def post_skills_exit_plan(req: ExitPlanRequest) -> dict[str, Any]:
+    """Run trader-exit stop-loss and R-multiple target planner."""
+    from src.day_trader_skills import plan_exit_bracket
+
+    return plan_exit_bracket(
+        symbol=req.symbol.strip().upper(),
+        entry_price=req.entry_price,
+        stop_rule=req.stop_rule,
+        target_rule=req.target_rule,
+    )
+
+
+@app.post("/api/v1/skills/timemachine")
+def post_skills_timemachine(req: TimeMachineRequest) -> dict[str, Any]:
+    """Run trader-timemachine 5,000-10,000 session bootstrap & history replay."""
+    from src.day_trader_skills import run_timemachine_replay
+
+    return run_timemachine_replay(
+        symbol=req.symbol.strip().upper(),
+        entry=req.entry,
+        stop=req.stop,
+        target=req.target,
+        entry_time=req.entry_time,
+        replays=req.replays,
+        seed=req.seed,
+    )
+
+
+@app.post("/api/v1/skills/budget-size")
+def post_skills_budget_size(req: BudgetSizeRequest) -> dict[str, Any]:
+    """Run trader-budget risk-budgeted position sizing against trader/plan.json."""
+    from src.day_trader_skills import size_position_budget
+
+    return size_position_budget(budget=req.budget)
+
+
+@app.post("/api/v1/skills/risk-check")
+def post_skills_risk_check() -> dict[str, Any]:
+    """Run trader-risk pre-trade discipline & limit checks on trader/orders.json."""
+    from src.day_trader_skills import check_day_trader_risk
+
+    return check_day_trader_risk()
+
+
+@app.get("/api/v1/skills/broker-tickets")
+def get_skills_broker_tickets() -> dict[str, Any]:
+    """Run trader-broker plain-English order ticket generator."""
+    from src.day_trader_skills import run_broker_tickets
+
+    return run_broker_tickets()
+
+
+@app.get("/api/v1/skills/alerts")
+def get_skills_alerts() -> dict[str, Any]:
+    """List configured trader-alerts rules."""
+    from src.day_trader_skills import manage_price_alerts
+
+    return manage_price_alerts(action="list")
+
+
+@app.post("/api/v1/skills/alerts")
+def post_skills_alerts(req: SkillAlertRequest) -> dict[str, Any]:
+    """Add or evaluate trader-alerts rules."""
+    from src.day_trader_skills import manage_price_alerts
+
+    return manage_price_alerts(
+        action=req.action,
+        symbol=req.symbol.strip().upper() if req.symbol else None,
+        above=req.above,
+        below=req.below,
+    )
+
+
+@app.get("/api/v1/skills/analyst/{symbol}")
+def get_skills_analyst(symbol: str, quarters: int = 6) -> dict[str, Any]:
+    """Run trader-analyst SEC EDGAR quarterly XBRL facts."""
+    from src.day_trader_skills import get_analyst_facts
+
+    return get_analyst_facts(ticker=symbol.strip().upper(), quarters=quarters)
+
+
+@app.get("/api/v1/skills/congress")
+def get_skills_congress(member: str = "pelosi", limit: int = 15) -> dict[str, Any]:
+    """Run trader-pelosi Congressional Stock Trade PTR filings tracker."""
+    from src.day_trader_skills import get_congress_trades
+
+    return get_congress_trades(member=member, limit=limit)
+
+
+class UpdateBracketsRequest(BaseModel):
+    stop_loss_price: float
+    take_profit_price: float
+
+
+@app.patch("/api/v1/portfolio/positions/{symbol}/brackets")
+def update_position_brackets(symbol: str, req: UpdateBracketsRequest) -> dict[str, Any]:
+    """Update stop-loss and take-profit prices for an open position."""
+    clean_sym = _clean_sym(symbol)
+    if req.stop_loss_price <= 0 or req.take_profit_price <= req.stop_loss_price:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Stop-loss must be positive and below take-profit.",
+        )
+    try:
+        with get_pg_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE positions
+                SET stop_loss_price = %s,
+                    trailing_stop_price = %s,
+                    take_profit_price = %s,
+                    updated_at = NOW()
+                WHERE symbol = %s AND quantity > 0
+                RETURNING symbol, stop_loss_price, take_profit_price;
+                """,
+                (
+                    Decimal(str(round(req.stop_loss_price, 2))),
+                    Decimal(str(round(req.stop_loss_price, 2))),
+                    Decimal(str(round(req.take_profit_price, 2))),
+                    clean_sym,
+                ),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if not row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"No open position found for {clean_sym}",
+                )
+            return {
+                "ok": True,
+                "symbol": row["symbol"],
+                "stop_loss_price": str(row["stop_loss_price"]),
+                "take_profit_price": str(row["take_profit_price"]),
+            }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Failed to update brackets: {exc}",
+        ) from exc
+
+
+@app.get("/api/v1/portfolio/tax-summary")
+def get_portfolio_tax_summary() -> dict[str, Any]:
+    """Return cumulative statutory tax and slippage summary from fills table."""
+    try:
+        with get_pg_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) AS fills_count,
+                    COALESCE(SUM(stt_tax), 0) AS total_stt,
+                    COALESCE(SUM(exchange_fees), 0) AS total_exchange,
+                    COALESCE(SUM(gst_tax), 0) AS total_gst,
+                    COALESCE(SUM(stamp_duty), 0) AS total_stamp,
+                    COALESCE(SUM(total_fees), 0) AS total_fees
+                FROM fills;
+                """
+            )
+            row = cur.fetchone() or {}
+            return {
+                "fills_count": int(row.get("fills_count") or 0),
+                "total_stt": str(round(float(row.get("total_stt") or 0), 2)),
+                "total_exchange": str(round(float(row.get("total_exchange") or 0), 2)),
+                "total_gst": str(round(float(row.get("total_gst") or 0), 2)),
+                "total_stamp": str(round(float(row.get("total_stamp") or 0), 2)),
+                "total_fees": str(round(float(row.get("total_fees") or 0), 2)),
+            }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Failed to fetch tax summary: {exc}",
+        ) from exc

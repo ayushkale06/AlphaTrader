@@ -1,0 +1,22 @@
+{
+  "rules": [
+    {
+      "id": "hdfcbank.ns-above-862",
+      "symbol": "HDFCBANK.NS",
+      "type": "above",
+      "price": 862.0
+    },
+    {
+      "id": "tcs.ns-above-2500",
+      "symbol": "TCS.NS",
+      "type": "above",
+      "price": 2500.0
+    },
+    {
+      "id": "tcs.ns-above-2550",
+      "symbol": "TCS.NS",
+      "type": "above",
+      "price": 2550.0
+    }
+  ]
+}
