@@ -91,6 +91,8 @@ class LiveAutonomousPaperEngine:
         self._position_entry_ts: dict[str, float] = {}
         self._confluence_map: dict[str, dict[str, Any]] = {}
         self._news_cache: dict[str, tuple[float, bool, str]] = {}
+        self._returns_by_symbol: dict[str, list[float]] = {}
+        self._last_eod_date: str | None = None
 
     async def fetch_real_quote(self, symbol: str) -> dict[str, Any] | None:
         """Fetch latest 5m multi-day candles and quote metadata from Yahoo Finance."""
@@ -914,6 +916,12 @@ class LiveAutonomousPaperEngine:
 
         # Multi-timeframe trend alignment (5m, 15m, 1h) from 5d 5m candles
         closes_f = [float(c.close) for c in candles]
+        if len(closes_f) >= 2:
+            self._returns_by_symbol[sym] = [
+                (closes_f[i] - closes_f[i - 1]) / closes_f[i - 1]
+                for i in range(max(1, len(closes_f) - 40), len(closes_f))
+                if closes_f[i - 1] > 0
+            ]
         m5_dir = "UP" if (ema_9 is not None and ema_21 is not None and ema_9 >= ema_21) else "DOWN"
         c15 = closes_f[::3]
         m15_dir = (
@@ -1059,6 +1067,63 @@ class LiveAutonomousPaperEngine:
             )
         except Exception as e:
             logger.debug("Portfolio meta sync skipped: %s", e)
+
+    async def _maybe_dispatch_eod_report(self) -> None:
+        """Generate and broadcast EOD report vs NIFTY 50 once daily after 15:35 IST."""
+        ist_now = datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+        today_str = ist_now.date().isoformat()
+        if (
+            ist_now.weekday() >= 5
+            or ist_now.hour != 15
+            or ist_now.minute < 35
+            or self._last_eod_date == today_str
+        ):
+            return
+        self._last_eod_date = today_str
+        try:
+            nifty_pct = 0.0
+            nifty_data = await self.fetch_real_quote("^NSEI")
+            if nifty_data:
+                n_meta = nifty_data.get("meta", {})
+                n_ltp = float(n_meta.get("regularMarketPrice") or 0)
+                n_prev = float(n_meta.get("chartPreviousClose") or 0)
+                if n_ltp > 0 and n_prev > 0:
+                    nifty_pct = round(((n_ltp - n_prev) / n_prev) * 100, 2)
+
+            eq = float(self.r.hget("alphatrader:portfolio:meta", "equity") or 10000000)
+            real = float(self.r.hget("alphatrader:portfolio:meta", "realized_pnl") or 0)
+            unreal = float(self.r.hget("alphatrader:portfolio:meta", "unrealized_pnl") or 0)
+            port_pct = round(((eq - 10000000.0) / 10000000.0) * 100, 2)
+            alpha_pct = round(port_pct - nifty_pct, 2)
+
+            eod = {
+                "date": today_str,
+                "equity_inr": round(eq, 2),
+                "realized_pnl": round(real, 2),
+                "unrealized_pnl": round(unreal, 2),
+                "portfolio_return_pct": port_pct,
+                "nifty50_return_pct": nifty_pct,
+                "alpha_vs_nifty_pct": alpha_pct,
+                "generated_at": datetime.datetime.now(datetime.UTC).isoformat(),
+            }
+            self.r.set("alphatrader:eod:latest", json.dumps(eod))
+            alert_payload = {
+                "alert_id": f"eod-{today_str}",
+                "level": "INFO",
+                "category": "EOD_REPORT",
+                "title": f"EOD Report ({today_str})",
+                "message": (
+                    f"Equity: INR {eq:,.2f} ({port_pct:+.2f}%) | "
+                    f"NIFTY50: {nifty_pct:+.2f}% | Alpha: {alpha_pct:+.2f}%"
+                ),
+                "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                "symbol": "^NSEI",
+            }
+            self.r.lpush("alphatrader:alerts", json.dumps(alert_payload))
+            self.r.ltrim("alphatrader:alerts", 0, 99)
+            await self.dispatch_external_webhook(alert_payload)
+        except Exception as exc:
+            logger.debug("EOD report dispatch skipped: %s", exc)
 
     async def run_loop(self) -> None:
         """Main periodic autonomous trading engine loop."""
@@ -1233,6 +1298,19 @@ class LiveAutonomousPaperEngine:
 
                     # HIGH-CONVICTION BUY ENTRY (no duplicate open position, max 5 open)
                     if held_qty == 0 and len(open_positions) < 5 and action == "BUY_SIGNAL":
+                        from src.mcp_servers.risk_guardrail.sector_guard import (
+                            check_sector_and_correlation,
+                        )
+
+                        sec_ok, sec_msg = check_sector_and_correlation(
+                            sym,
+                            list(open_positions.keys()),
+                            self._returns_by_symbol,
+                        )
+                        if not sec_ok:
+                            logger.info("Sector/Corr guard blocked BUY %s: %s", sym, sec_msg)
+                            continue
+
                         atr_val = Decimal(str(confluence["atr_14"]))
                         sizer = PositionSizer()
                         s_res = sizer.size_order(
@@ -1288,6 +1366,7 @@ class LiveAutonomousPaperEngine:
                             open_positions[sym] = qty
 
                 self._sync_portfolio_meta()
+                await self._maybe_dispatch_eod_report()
                 await asyncio.sleep(5)
             except Exception as e:
                 logger.error("Error in trading loop: %s", e)

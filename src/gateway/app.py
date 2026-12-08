@@ -2635,3 +2635,88 @@ def get_portfolio_tax_summary() -> dict[str, Any]:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Failed to fetch tax summary: {exc}",
         ) from exc
+
+
+class WalkForwardRequest(BaseModel):
+    symbol: str = "RELIANCE.NS"
+    train_bars: int = 90
+    test_bars: int = 30
+
+
+@app.get("/api/v1/brokers/status")
+def get_brokers_status() -> dict[str, Any]:
+    """Return active broker adapter and Zerodha Kite Connect readiness."""
+    from src.brokers import KiteBrokerAdapter, get_active_broker
+
+    active = get_active_broker()
+    kite = KiteBrokerAdapter()
+    return {
+        "active_broker": active.broker_name,
+        "is_live": active.is_live,
+        "adapters": [
+            {"name": "PAPER_MATCHING_ENGINE", "is_live": False, "ready": True},
+            {
+                "name": kite.broker_name,
+                "is_live": kite.is_live,
+                "ready": bool(kite.api_key and kite.access_token),
+            },
+        ],
+    }
+
+
+@app.post("/api/v1/backtest/walk-forward")
+def post_walk_forward_backtest(req: WalkForwardRequest) -> dict[str, Any]:
+    """Run rolling in-sample optimization and out-of-sample walk-forward verification."""
+    import httpx
+
+    from src.backtesting.walk_forward import run_walk_forward_optimization
+
+    clean_sym = _clean_sym(req.symbol)
+    closes: list[float] = []
+    try:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{clean_sym}?interval=1d&range=1y"
+        with httpx.Client(timeout=8.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            resp = client.get(url)
+            if resp.status_code == 200:
+                res = resp.json().get("chart", {}).get("result", [])
+                if res:
+                    raw_c = res[0].get("indicators", {}).get("quote", [{}])[0].get("close", [])
+                    closes = [float(x) for x in raw_c if x is not None]
+    except Exception as exc:
+        logger.debug("Walk-forward Yahoo fetch skipped: %s", exc)
+
+    result = run_walk_forward_optimization(
+        closes=closes,
+        train_bars=req.train_bars,
+        test_bars=req.test_bars,
+    )
+    return {"symbol": clean_sym, "bars_used": len(closes), **result}
+
+
+@app.get("/api/v1/portfolio/eod-report")
+def get_portfolio_eod_report() -> dict[str, Any]:
+    """Return latest EOD report vs NIFTY 50 benchmark."""
+    try:
+        r = get_redis_client()
+        raw = r.get("alphatrader:eod:latest")
+        if raw:
+            data: dict[str, Any] = json.loads(raw)
+            return data
+        summary = get_portfolio_summary()
+        eq = float(summary.equity)
+        port_pct = round(((eq - 10000000.0) / 10000000.0) * 100, 2)
+        return {
+            "date": datetime.datetime.now(datetime.UTC).date().isoformat(),
+            "equity_inr": round(eq, 2),
+            "realized_pnl": round(float(summary.realized_pnl), 2),
+            "unrealized_pnl": round(float(summary.unrealized_pnl), 2),
+            "portfolio_return_pct": port_pct,
+            "nifty50_return_pct": 0.0,
+            "alpha_vs_nifty_pct": port_pct,
+            "status": "INTRADAY_LIVE_PREVIEW",
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Failed to compute EOD report: {exc}",
+        ) from exc

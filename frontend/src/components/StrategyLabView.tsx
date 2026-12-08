@@ -35,6 +35,35 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
   const [btRunning, setBtRunning] = useState(false);
   const [btResult, setBtResult] = useState<BacktestRunResponse | null>(null);
   const [btError, setBtError] = useState<string | null>(null);
+  const [wfRunning, setWfRunning] = useState(false);
+  const [wfResult, setWfResult] = useState<{
+    avg_in_sample_pct: number;
+    avg_out_of_sample_pct: number;
+    avg_oos_sharpe: number;
+    overfit_decay_pct: number;
+    verdict: string;
+    windows: Array<{
+      window: number;
+      best_params: string;
+      in_sample_pct: number;
+      out_of_sample_pct: number;
+      oos_sharpe: number;
+    }>;
+  } | null>(null);
+
+  const runWalkForward = async () => {
+    setWfRunning(true);
+    try {
+      const resp = await fetch('/api/v1/backtest/walk-forward', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol: selectedSymbol, train_bars: 90, test_bars: 30 }),
+      });
+      if (resp.ok) setWfResult(await resp.json());
+    } finally {
+      setWfRunning(false);
+    }
+  };
 
   const runBacktest = async () => {
     setBtRunning(true);
@@ -181,15 +210,56 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={runBacktest}
-            disabled={btRunning}
-            className="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 transition disabled:opacity-50"
-          >
-            <Play className="w-3.5 h-3.5" />
-            {btRunning ? 'Running Backtest...' : `Run Backtest on ${selectedSymbol}`}
-          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={runBacktest}
+              disabled={btRunning}
+              className="w-full py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 transition disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5" />
+              {btRunning ? 'Running...' : 'Run Backtest'}
+            </button>
+            <button
+              type="button"
+              onClick={runWalkForward}
+              disabled={wfRunning}
+              className="w-full py-2.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 font-bold text-xs flex items-center justify-center gap-1.5 transition disabled:opacity-50"
+            >
+              {wfRunning ? 'Optimizing...' : 'Walk-Forward Verify'}
+            </button>
+          </div>
+
+          {wfResult && (
+            <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800 text-[11px] font-mono space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Out-of-Sample Verdict:</span>
+                <span
+                  className={`font-bold px-2 py-0.5 rounded ${
+                    wfResult.verdict === 'ROBUST_OOS'
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-amber-500/20 text-amber-300'
+                  }`}
+                >
+                  {wfResult.verdict}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2 tabular-nums">
+                <div>
+                  <span className="text-slate-500">IS Avg: </span>
+                  <span className="text-slate-200">{wfResult.avg_in_sample_pct}%</span>
+                </div>
+                <div>
+                  <span className="text-slate-500">OOS Avg: </span>
+                  <span className="text-emerald-400">{wfResult.avg_out_of_sample_pct}%</span>
+                </div>
+                <div>
+                  <span className="text-slate-500">OOS Sharpe: </span>
+                  <span className="text-sky-300">{wfResult.avg_oos_sharpe}</span>
+                </div>
+              </div>
+            </div>
+          )}
 
           {btError && <div className="text-xs text-rose-400">{btError}</div>}
 
