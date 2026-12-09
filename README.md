@@ -54,6 +54,14 @@ flowchart LR
 
 For full component diagrams, domain schema class diagrams, order state machines, sequence diagrams of the tick-to-fill lifecycle, and the deterministic risk-halt circuit breaker path, see **[`docs/architecture.md`](docs/architecture.md)** and **[`docs/contracts.md`](docs/contracts.md)**.
 
+### Autonomous 6-Gate Engine & 3D Web Terminal
+- **6-Gate Autonomous Paper Execution** ([`scripts/live_trading_worker.py`](scripts/live_trading_worker.py)): Evaluates NSE NIFTY-10 equities across market hours/regime, multi-timeframe confluence (5m/15m/1h), 11 imported Day-Trader skills ([`src/day_trader_skills/`](src/day_trader_skills/) & `.claude/skills/trader-*`), sector & correlation limits ([`src/mcp_servers/risk_guardrail/sector_guard.py`](src/mcp_servers/risk_guardrail/sector_guard.py)), pre-trade risk invariants, and bracket exits (Stop-Loss, Trailing Stop, Take-Profit, Strategy Reversal, and 15:20 IST auto-square-off).
+- **4-Tab 3D React/Vite Terminal** ([`frontend/`](frontend/)):
+  1. **Live Desk**: NIFTY-10 scanner with Market Breadth & multi-timeframe badges, TradingView Lightweight CandlestickChart (IST-aligned with toggleable EMA, Volume & RSI(14)), 1-click price alerts, and live 6-Gate Autopilot Bot Brain.
+  2. **Portfolio & Positions**: Real-time MTM P&L over WebSockets (`WS LIVE`), Capital Allocation ring, All-Time Statutory Cost Breakdown (STT, Exchange Fees, GST, Stamp Duty), Session Execution Calendar (IST), click-to-edit SL/TP brackets, and CSV trade journal export.
+  3. **Strategy & Backtest**: Multi-strategy Confluence Matrix, Historical Backtest Lab, Walk-Forward Overfit Verifier ([`src/backtesting/walk_forward.py`](src/backtesting/walk_forward.py)), and 10-Day Monte Carlo & Hurst Cone Visualizer.
+  4. **Risk & Ledger**: Real-time Risk Guardrails telemetry, Pre-Trade Audit Log, Double-Entry Accounting Ledger, and `Ctrl + K` Pro Command Palette.
+
 ---
 
 ## 4. Technology Stack
@@ -67,7 +75,9 @@ For full component diagrams, domain schema class diagrams, order state machines,
 | **System of Record** | PostgreSQL 16 | ACID double-entry paper portfolio ledger & immutable risk audit log |
 | **Low-Latency State** | Redis 7 | Intraday PnL, daily high-water mark (HWM), rate limiters, and floor-halt kill switch |
 | **Observability** | OpenTelemetry, Prometheus, Grafana, Structured JSON Logging | Distributed `correlation_id` tracing, real-time metrics, and audit dashboards |
-| **Deployment & CI** | Docker Compose, Kubernetes (Helm), GitHub Actions, Ruff, Pytest, Hypothesis | Reproducible local stack, cloud-native orchestration, property-based testing |
+| **API & Streaming** | FastAPI, Uvicorn, WebSockets (`WS LIVE`) | Sub-second live quotes, portfolio MTM updates, backtest & risk REST APIs (`src/gateway/app.py`) |
+| **Web Terminal** | React 19, TypeScript, Vite 8, Tailwind CSS 4, `lightweight-charts`, `motion` | 4-tab 3D trading desk, IST candlestick charts (EMA/VOL/RSI), Monte Carlo cone & `Ctrl + K` palette |
+| **Deployment & CI** | Docker Compose, Kubernetes (Helm), GitHub Actions, Ruff, Pytest, Hypothesis, `oxlint` | Reproducible local stack, cloud-native orchestration, Python + Node 22 CI quality gates |
 
 ---
 
@@ -118,6 +128,25 @@ make test-integration
 python -m src.common.healthcheck
 ```
 
+### Running the Live Web Terminal & Autonomous Worker
+
+With the Docker infrastructure running (`make up`), launch the three application processes in separate terminals:
+
+```powershell
+# Terminal 1 — FastAPI Gateway & WebSocket Server (http://127.0.0.1:8001)
+.\.venv\Scripts\python.exe -m uvicorn src.gateway.app:app --host 127.0.0.1 --port 8001 --reload
+
+# Terminal 2 — 6-Gate Autonomous Paper Trading Worker
+.\.venv\Scripts\python.exe scripts\live_trading_worker.py
+
+# Terminal 3 — 3D React/Vite Frontend Terminal (http://127.0.0.1:3001/)
+cd frontend
+npm ci
+npm run dev
+```
+
+Open **`http://127.0.0.1:3001/`** in your browser to access the live 4-tab terminal.
+
 ---
 
 ## 6. Component & Sprint Status Table
@@ -141,6 +170,11 @@ python -m src.common.healthcheck
 | **LangGraph Orchestrator** | [`src/orchestrator/`](src/orchestrator/) | Sprint 12 | ✅ Implemented & Tested (95% coverage) |
 | **Observability (OTel, Prometheus, Grafana)** | [`src/observability/`](src/observability/) | Sprint 15–16 | ✅ Implemented & Tested (95% coverage) |
 | **Kubernetes / Helm Chart** | [`deploy/k8s/`](deploy/k8s/) | Sprint 17–18 | ✅ Implemented & Validated (Templates, PDB, NetPol) |
+| **FastAPI Gateway & WebSocket Stream** | [`src/gateway/app.py`](src/gateway/app.py) | Live Terminal | ✅ Implemented (REST + `WS LIVE` sub-second streaming on `:8001`) |
+| **Autonomous 6-Gate Trading Worker** | [`scripts/live_trading_worker.py`](scripts/live_trading_worker.py) | Autonomous Engine | ✅ Implemented (Auto-buy, SL/TP/Trailing, Reversal & 15:20 IST square-off) |
+| **Day-Trader Skills & Sector Guard** | [`src/day_trader_skills/`](src/day_trader_skills/), [`sector_guard.py`](src/mcp_servers/risk_guardrail/sector_guard.py) | Risk & Confluence | ✅ Implemented (11 Trader Skills + Sector/Correlation caps) |
+| **Walk-Forward & Broker Adapters** | [`walk_forward.py`](src/backtesting/walk_forward.py), [`src/brokers/`](src/brokers/) | Quant & Execution | ✅ Implemented (Out-of-sample verification & Paper/Kite adapter) |
+| **3D React/Vite Web Terminal** | [`frontend/`](frontend/) | Web UI | ✅ Implemented & Verified (4-tab 3D UI, TradingView Charts, `Ctrl + K`) |
 
 ---
 

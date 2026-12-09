@@ -150,7 +150,7 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                   </td>
                   <td className="py-2.5 px-2 text-center">
                     <span
-                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      className={`inline-block whitespace-nowrap px-2 py-0.5 rounded text-[10px] font-bold ${
                         row.action === 'BUY_SIGNAL'
                           ? 'bg-emerald-500/20 text-emerald-300'
                           : row.action === 'EXIT_SIGNAL'
@@ -161,7 +161,10 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
                       {row.strategies_long.length}/3 • {row.action.replace('_', ' ')}
                     </span>
                   </td>
-                  <td className="py-2.5 pl-2 font-sans text-[11px] text-slate-400 max-w-xs truncate">
+                  <td
+                    title={row.reason}
+                    className="py-2.5 pl-2 font-sans text-[11px] text-slate-400 max-w-xs truncate"
+                  >
                     {row.reason}
                   </td>
                 </tr>

@@ -32,13 +32,17 @@ export const Motion3DCard: React.FC<Motion3DCardProps> = ({
     setTilt({ rx: 0, ry: 0, gx: 50, gy: 50, hovered: false });
   };
 
+  const tokens = className.split(/\s+/).filter(Boolean);
+  const gridTokens = tokens.filter((t) => /(?:^|:)(?:col|row)-span-/.test(t));
+  const cardTokens = tokens.filter((t) => !/(?:^|:)(?:col|row)-span-/.test(t));
+
   return (
     <motion.div
       initial={{ opacity: 0, y: 14, rotateX: 4, scale: 0.985 }}
       animate={{ opacity: 1, y: 0, rotateX: 0, scale: 1 }}
       transition={{ duration: 0.35, delay, ease: [0.16, 1, 0.3, 1] }}
       style={{ perspective: '1100px' }}
-      className={className.includes('lg:col-span-2') ? 'lg:col-span-2' : undefined}
+      className={gridTokens.length > 0 ? gridTokens.join(' ') : undefined}
     >
       <div
         ref={cardRef}
@@ -51,7 +55,7 @@ export const Motion3DCard: React.FC<Motion3DCardProps> = ({
             ? 'transform 90ms ease-out, box-shadow 200ms ease, border-color 200ms ease'
             : 'transform 380ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 300ms ease, border-color 300ms ease',
         }}
-        className={`terminal-panel relative overflow-hidden h-full ${className.replace('lg:col-span-2', '').trim()}`}
+        className={`terminal-panel relative overflow-hidden h-full ${cardTokens.join(' ')}`}
       >
         <div
           aria-hidden="true"
