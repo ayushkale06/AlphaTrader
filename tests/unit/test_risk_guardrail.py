@@ -328,3 +328,47 @@ class TestDeterministicRiskEvaluator:
         b64_sig = base64.urlsafe_b64encode(sig).decode("ascii")
         with pytest.raises(ValueError, match="Invalid JSON payload"):
             tm.verify_token(f"{b64_bad}.{b64_sig}")
+
+
+class TestSectorAndCorrelationGuard:
+    """Verify sector concentration and rolling correlation limits."""
+
+    def test_get_sector_and_pearson_edge_cases(self) -> None:
+        from src.mcp_servers.risk_guardrail.sector_guard import (
+            get_sector,
+            pearson_correlation,
+        )
+
+        assert get_sector("hdfcbank.ns") == "Banking"
+        assert get_sector("UNKNOWN.NS") == "Other"
+        assert pearson_correlation([0.01, 0.02], [0.01, 0.02]) == 0.0
+        assert pearson_correlation([0.0] * 6, [0.01, 0.02, -0.01, 0.03, 0.01, 0.02]) == 0.0
+
+    def test_sector_cap_and_correlation_blocks(self) -> None:
+        from src.mcp_servers.risk_guardrail.sector_guard import (
+            check_sector_and_correlation,
+        )
+
+        # Sector cap reached (2 Banking stocks already held)
+        ok, msg = check_sector_and_correlation("SBIN.NS", ["HDFCBANK.NS", "ICICIBANK.NS"])
+        assert not ok
+        assert "Sector cap reached" in msg
+
+        # High correlation block
+        rets = {
+            "RELIANCE.NS": [0.01, -0.02, 0.015, 0.005, -0.01, 0.02],
+            "TCS.NS": [0.01, -0.02, 0.015, 0.005, -0.01, 0.02],
+            "INFY.NS": [-0.01, 0.02, -0.015, -0.005, 0.01, -0.02],
+        }
+        ok_corr, msg_corr = check_sector_and_correlation(
+            "TCS.NS", ["RELIANCE.NS", "TCS.NS"], returns_by_symbol=rets
+        )
+        assert not ok_corr
+        assert "High correlation" in msg_corr
+
+        # Uncorrelated symbol in open sector passes
+        ok_pass, msg_pass = check_sector_and_correlation(
+            "INFY.NS", ["RELIANCE.NS"], returns_by_symbol=rets
+        )
+        assert ok_pass
+        assert "IT (0/2)" in msg_pass

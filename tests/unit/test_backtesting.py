@@ -670,3 +670,40 @@ class TestAuditStateIsolation:
 
         after_bytes = tracked_path.read_bytes()
         assert before_bytes == after_bytes
+
+
+class TestWalkForwardOptimizer:
+    """Verify rolling out-of-sample walk-forward optimization."""
+
+    def test_insufficient_data_returns_status(self) -> None:
+        from src.backtesting.walk_forward import run_walk_forward_optimization
+
+        res = run_walk_forward_optimization([100.0 + i for i in range(50)])
+        assert res["status"] == "INSUFFICIENT_DATA"
+        assert res["windows"] == []
+
+    def test_simulate_ema_segment_short_and_crossovers(self) -> None:
+        from src.backtesting.walk_forward import _simulate_ema_segment
+
+        assert _simulate_ema_segment([100.0] * 10, fast=5, slow=15) == (0.0, 0.0)
+
+        # Upward then downward wave triggers entry, exit, and open-at-end paths
+        wave = [100.0 + (i if i < 25 else 50 - i) for i in range(50)] + [
+            110.0 + i for i in range(15)
+        ]
+        ret, sharpe = _simulate_ema_segment(wave, fast=5, slow=15)
+        assert isinstance(ret, float)
+        assert isinstance(sharpe, float)
+
+    def test_walk_forward_completed_windows(self) -> None:
+        import math
+
+        from src.backtesting.walk_forward import run_walk_forward_optimization
+
+        closes = [100.0 + i * 0.25 + math.sin(i / 4.0) * 3.0 for i in range(180)]
+        res = run_walk_forward_optimization(closes, train_bars=90, test_bars=30)
+        assert res["status"] == "COMPLETED"
+        windows = res["windows"]
+        assert isinstance(windows, list)
+        assert len(windows) >= 2
+        assert res["verdict"] in ("ROBUST_OOS", "HIGH_OVERFIT_RISK")
