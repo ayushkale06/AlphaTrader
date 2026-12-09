@@ -320,18 +320,23 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
             ))}
           </div>
           {taxSummary && (
-            <div className="pt-2 border-t border-slate-800/80 grid grid-cols-2 gap-1.5 text-[10px] font-mono">
-              <div className="text-slate-400">
-                STT: <span className="text-slate-200">{fmtINR(taxSummary.total_stt)}</span>
+            <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+              <div className="text-[10px] font-mono text-slate-500 uppercase tracking-wider">
+                All-Time Statutory Ledger ({taxSummary.fills_count} fills)
               </div>
-              <div className="text-slate-400">
-                GST: <span className="text-slate-200">{fmtINR(taxSummary.total_gst)}</span>
-              </div>
-              <div className="text-slate-400">
-                Stamp: <span className="text-slate-200">{fmtINR(taxSummary.total_stamp)}</span>
-              </div>
-              <div className="text-amber-300 font-bold">
-                Total Fees: {fmtINR(taxSummary.total_fees)}
+              <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
+                <div className="text-slate-400">
+                  STT: <span className="text-slate-200">{fmtINR(taxSummary.total_stt)}</span>
+                </div>
+                <div className="text-slate-400">
+                  GST: <span className="text-slate-200">{fmtINR(taxSummary.total_gst)}</span>
+                </div>
+                <div className="text-slate-400">
+                  Stamp: <span className="text-slate-200">{fmtINR(taxSummary.total_stamp)}</span>
+                </div>
+                <div className="text-amber-300 font-bold">
+                  Total Fees: {fmtINR(taxSummary.total_fees)}
+                </div>
               </div>
             </div>
           )}
