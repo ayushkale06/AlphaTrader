@@ -49,6 +49,32 @@ jobs:
       - name: Verify CLI healthcheck entry point
         run: make healthcheck
 
+  frontend-quality-gates:
+    name: Frontend Build & Lint (Node 22)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: TypeScript & Vite production build
+        run: npm run build
+
+      - name: Run oxlint
+        run: npm run lint
+
   infrastructure-integration:
     name: Infrastructure Integration (PostgreSQL, Redis, Redpanda)
     runs-on: ubuntu-latest

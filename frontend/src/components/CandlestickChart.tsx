@@ -131,7 +131,6 @@ export const CandlestickChart: React.FC<Props> = ({
         },
       },
       localization: {
-        priceFormatter: (price: number) => `₹${price.toFixed(2)}`,
         timeFormatter: (time: number) => {
           const date = new Date(time * 1000);
           return date.toLocaleTimeString('en-IN', {
@@ -150,6 +149,10 @@ export const CandlestickChart: React.FC<Props> = ({
       borderVisible: false,
       wickUpColor: '#10b981',
       wickDownColor: '#ef4444',
+      priceFormat: {
+        type: 'custom',
+        formatter: (price: number) => `₹${price.toFixed(2)}`,
+      },
     });
 
     const ema9Series = chart.addSeries(LineSeries, {
@@ -187,6 +190,10 @@ export const CandlestickChart: React.FC<Props> = ({
       priceScaleId: 'rsi',
       priceLineVisible: false,
       lastValueVisible: true,
+      priceFormat: {
+        type: 'custom',
+        formatter: (p: number) => p.toFixed(1),
+      },
     });
     chart.priceScale('rsi').applyOptions({
       scaleMargins: { top: 0.72, bottom: 0.02 },

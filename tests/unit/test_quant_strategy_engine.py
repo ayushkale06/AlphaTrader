@@ -765,7 +765,7 @@ def test_strategies_full_branches() -> None:
 
 def test_quant_strategy_cache_methods() -> None:
     # 1. Test resilient handling when Redis is disconnected
-    cache = QuantStrategyCache(redis_url="redis://127.0.0.1:6379/0")
+    cache = QuantStrategyCache(redis_url="redis://127.0.0.1:1/0")
     cache.save_target_portfolio({"TCS.NS": "0.10"})
     assert cache.get_target_portfolio() is None
     cache.record_heartbeat("HEALTHY", 100)

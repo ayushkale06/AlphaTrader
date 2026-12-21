@@ -798,7 +798,7 @@ def get_risk_telemetry() -> RiskTelemetryResponse:
         live_open_count = tel.open_positions_count
         try:
             with get_pg_connection() as conn, conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) AS cnt FROM positions WHERE quantity > 0;")
+                cur.execute("SELECT COUNT(*) AS cnt FROM positions WHERE quantity != 0;")
                 row = cur.fetchone()
                 if row is not None:
                     live_open_count = int(row["cnt"])
@@ -1186,6 +1186,7 @@ def execute_manual_paper_order(order: ManualOrderRequest) -> ManualOrderResponse
             raw_accs = cur.fetchall()
             accs: dict[str, Any] = {r["account_code"]: r["account_id"] for r in raw_accs}
             cash_id = accs["1000"]
+            realized_pnl_id = accs.get("4000", accs["1000"])
             stt_id = accs.get("5101", accs["1000"])
             ex_id = accs.get("5102", accs["1000"])
             gst_id = accs.get("5103", accs["1000"])
@@ -1295,68 +1296,123 @@ def execute_manual_paper_order(order: ManualOrderRequest) -> ManualOrderResponse
                 (entry_id, event_id, fill_id, narration, now, corr_id),
             )
 
-            # Postings
+            # Query current position BEFORE journal postings so SHORT/LONG P&L balances exactly
+            cur.execute(
+                """
+                SELECT quantity, average_entry_price, realized_pnl
+                FROM positions WHERE symbol = %s;
+                """,
+                (symbol,),
+            )
+            pos_row = cur.fetchone()
+            prev_qty = (
+                Decimal(str(pos_row["quantity"]))
+                if pos_row and pos_row["quantity"] is not None
+                else Decimal("0")
+            )
+            prev_price = (
+                Decimal(str(pos_row["average_entry_price"]))
+                if pos_row and pos_row["average_entry_price"] is not None
+                else executed_price
+            )
+            prev_realized = (
+                Decimal(str(pos_row["realized_pnl"]))
+                if pos_row and pos_row["realized_pnl"] is not None
+                else Decimal("0")
+            )
+
+            qty_dec = Decimal(order.quantity)
+            is_opening = prev_qty == Decimal("0")
             if side == "BUY":
-                cur.execute(
-                    """
-                    INSERT INTO journal_postings (
-                        posting_id, entry_id, account_id, direction, amount, sequence_num
+                if prev_qty >= Decimal("0"):
+                    new_qty = prev_qty + qty_dec
+                    new_avg = (
+                        ((prev_qty * prev_price) + total_val) / new_qty
+                        if new_qty > 0
+                        else executed_price
+                    ).quantize(Decimal("0.01"))
+                    trade_pnl = Decimal("0")
+                    buy_inv = total_val
+                else:
+                    cover_qty = min(qty_dec, abs(prev_qty))
+                    extra_qty = max(Decimal("0"), qty_dec - abs(prev_qty))
+                    trade_pnl = ((prev_price - executed_price) * cover_qty).quantize(
+                        Decimal("0.01")
                     )
-                    VALUES
-                        (gen_random_uuid(), %s, %s, 'DEBIT', %s, 1),
-                        (gen_random_uuid(), %s, %s, 'DEBIT', %s, 2),
-                        (gen_random_uuid(), %s, %s, 'DEBIT', %s, 3),
-                        (gen_random_uuid(), %s, %s, 'DEBIT', %s, 4),
-                        (gen_random_uuid(), %s, %s, 'DEBIT', %s, 5),
-                        (gen_random_uuid(), %s, %s, 'CREDIT', %s, 6);
-                    """,
-                    (
-                        entry_id,
-                        inv_id,
-                        total_val,
-                        entry_id,
-                        stt_id,
-                        stt,
-                        entry_id,
-                        ex_id,
-                        ex_fees,
-                        entry_id,
-                        gst_id,
-                        gst,
-                        entry_id,
-                        stamp_id,
-                        stamp,
-                        entry_id,
-                        cash_id,
-                        total_val + total_fees,
-                    ),
-                )
+                    new_qty = prev_qty + qty_dec
+                    new_avg = executed_price if new_qty > 0 else prev_price
+                    buy_inv = ((cover_qty * prev_price) + (extra_qty * executed_price)).quantize(
+                        Decimal("0.01")
+                    )
+                new_realized = prev_realized + trade_pnl
+                postings_list: list[tuple[Any, str, Decimal]] = [
+                    (inv_id, "DEBIT", buy_inv),
+                    (stt_id, "DEBIT", stt),
+                    (ex_id, "DEBIT", ex_fees),
+                    (gst_id, "DEBIT", gst),
+                    (stamp_id, "DEBIT", stamp),
+                    (cash_id, "CREDIT", total_val + total_fees),
+                ]
             else:
+                if prev_qty <= Decimal("0"):
+                    new_qty = prev_qty - qty_dec
+                    abs_new = abs(new_qty)
+                    new_avg = (
+                        ((abs(prev_qty) * prev_price) + total_val) / abs_new
+                        if abs_new > 0
+                        else executed_price
+                    ).quantize(Decimal("0.01"))
+                    trade_pnl = Decimal("0")
+                    sell_inv = total_val
+                else:
+                    sell_qty = min(qty_dec, prev_qty)
+                    extra_qty = max(Decimal("0"), qty_dec - prev_qty)
+                    trade_pnl = ((executed_price - prev_price) * sell_qty).quantize(Decimal("0.01"))
+                    new_qty = prev_qty - qty_dec
+                    new_avg = executed_price if new_qty < 0 else prev_price
+                    sell_inv = ((sell_qty * prev_price) + (extra_qty * executed_price)).quantize(
+                        Decimal("0.01")
+                    )
+                new_realized = prev_realized + trade_pnl
                 postings_list = [
                     (cash_id, "DEBIT", total_val - total_fees),
                     (stt_id, "DEBIT", stt),
                     (ex_id, "DEBIT", ex_fees),
                     (gst_id, "DEBIT", gst),
                     (stamp_id, "DEBIT", stamp),
-                    (inv_id, "CREDIT", total_val),
+                    (inv_id, "CREDIT", sell_inv),
                 ]
-                for s_num, (a_id, d, a) in enumerate(postings_list, 1):
-                    cur.execute(
-                        """
-                        INSERT INTO journal_postings (
-                            posting_id, entry_id, account_id, direction, amount, sequence_num
-                        ) VALUES (gen_random_uuid(), %s, %s, %s, %s, %s);
-                        """,
-                        (entry_id, a_id, d, a, s_num),
-                    )
 
-            # Update position
-            sl_val = order.stop_loss_price or str(
-                (executed_price * Decimal("0.985")).quantize(Decimal("0.05"))
-            )
-            tp_val = order.take_profit_price or str(
-                (executed_price * Decimal("1.035")).quantize(Decimal("0.05"))
-            )
+            if trade_pnl > 0:
+                postings_list.append((realized_pnl_id, "CREDIT", trade_pnl))
+            elif trade_pnl < 0:
+                postings_list.append((realized_pnl_id, "DEBIT", abs(trade_pnl)))
+
+            for s_num, (a_id, d, a) in enumerate(postings_list, 1):
+                cur.execute(
+                    """
+                    INSERT INTO journal_postings (
+                        posting_id, entry_id, account_id, direction, amount, sequence_num
+                    ) VALUES (gen_random_uuid(), %s, %s, %s, %s, %s);
+                    """,
+                    (entry_id, a_id, d, a, s_num),
+                )
+
+            # Update position (supports both LONG > 0 and SHORT < 0)
+
+            is_short_pos = new_qty < Decimal("0")
+            default_sl = (
+                executed_price * (Decimal("1.015") if is_short_pos else Decimal("0.985"))
+            ).quantize(Decimal("0.05"))
+            default_tp = (
+                executed_price * (Decimal("0.965") if is_short_pos else Decimal("1.035"))
+            ).quantize(Decimal("0.05"))
+            sl_val = order.stop_loss_price or str(default_sl)
+            tp_val = order.take_profit_price or str(default_tp)
+
+            mkt_val = (abs(new_qty) * executed_price).quantize(Decimal("0.01"))
+            unreal_pnl = ((executed_price - new_avg) * new_qty).quantize(Decimal("0.01"))
+
             cur.execute(
                 """
                 INSERT INTO positions (
@@ -1364,56 +1420,43 @@ def execute_manual_paper_order(order: ManualOrderRequest) -> ManualOrderResponse
                     unrealized_pnl, realized_pnl, updated_at,
                     stop_loss_price, take_profit_price, trailing_stop_price
                 )
-                VALUES (%s, %s, %s, %s, %s, 0.00, 0.00, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (symbol) DO UPDATE SET
-                    quantity = CASE
-                        WHEN %s = 'BUY' THEN positions.quantity + %s
-                        ELSE GREATEST(0, positions.quantity - %s)
-                    END,
-                    mark_price = %s,
-                    market_value = (CASE
-                        WHEN %s = 'BUY' THEN positions.quantity + %s
-                        ELSE GREATEST(0, positions.quantity - %s)
-                    END) * %s,
+                    quantity = EXCLUDED.quantity,
+                    average_entry_price = EXCLUDED.average_entry_price,
+                    mark_price = EXCLUDED.mark_price,
+                    market_value = EXCLUDED.market_value,
+                    unrealized_pnl = EXCLUDED.unrealized_pnl,
+                    realized_pnl = EXCLUDED.realized_pnl,
                     stop_loss_price = CASE
-                        WHEN %s = 'BUY' THEN %s
+                        WHEN %s THEN EXCLUDED.stop_loss_price
                         ELSE positions.stop_loss_price
                     END,
                     take_profit_price = CASE
-                        WHEN %s = 'BUY' THEN %s
+                        WHEN %s THEN EXCLUDED.take_profit_price
                         ELSE positions.take_profit_price
                     END,
                     trailing_stop_price = CASE
-                        WHEN %s = 'BUY' THEN %s
+                        WHEN %s THEN EXCLUDED.trailing_stop_price
                         ELSE positions.trailing_stop_price
                     END,
-                    updated_at = %s;
+                    updated_at = EXCLUDED.updated_at;
                 """,
                 (
                     symbol,
-                    order.quantity if side == "BUY" else 0,
+                    new_qty,
+                    new_avg,
                     executed_price,
-                    executed_price,
-                    total_val if side == "BUY" else 0,
+                    mkt_val,
+                    unreal_pnl,
+                    new_realized,
                     now,
                     sl_val,
                     tp_val,
                     sl_val,
-                    side,
-                    order.quantity,
-                    order.quantity,
-                    executed_price,
-                    side,
-                    order.quantity,
-                    order.quantity,
-                    executed_price,
-                    side,
-                    sl_val,
-                    side,
-                    tp_val,
-                    side,
-                    sl_val,
-                    now,
+                    is_opening,
+                    is_opening,
+                    is_opening,
                 ),
             )
 
@@ -2556,15 +2599,37 @@ class UpdateBracketsRequest(BaseModel):
 
 @app.patch("/api/v1/portfolio/positions/{symbol}/brackets")
 def update_position_brackets(symbol: str, req: UpdateBracketsRequest) -> dict[str, Any]:
-    """Update stop-loss and take-profit prices for an open position."""
+    """Update stop-loss and take-profit prices for an open LONG or SHORT position."""
     clean_sym = _clean_sym(symbol)
-    if req.stop_loss_price <= 0 or req.take_profit_price <= req.stop_loss_price:
+    if req.stop_loss_price <= 0 or req.take_profit_price <= 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Stop-loss must be positive and below take-profit.",
+            detail="Stop-loss and take-profit must both be positive.",
         )
     try:
         with get_pg_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT quantity FROM positions WHERE symbol = %s AND quantity != 0;",
+                (clean_sym,),
+            )
+            pos_row = cur.fetchone()
+            if not pos_row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"No open position found for {clean_sym}",
+                )
+            is_short = Decimal(str(pos_row["quantity"])) < Decimal("0")
+            if is_short and req.stop_loss_price <= req.take_profit_price:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="For SHORT positions, stop-loss must be above take-profit.",
+                )
+            if not is_short and req.take_profit_price <= req.stop_loss_price:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="For LONG positions, stop-loss must be below take-profit.",
+                )
+
             cur.execute(
                 """
                 UPDATE positions
@@ -2572,7 +2637,7 @@ def update_position_brackets(symbol: str, req: UpdateBracketsRequest) -> dict[st
                     trailing_stop_price = %s,
                     take_profit_price = %s,
                     updated_at = NOW()
-                WHERE symbol = %s AND quantity > 0
+                WHERE symbol = %s AND quantity != 0
                 RETURNING symbol, stop_loss_price, take_profit_price;
                 """,
                 (
@@ -2634,4 +2699,89 @@ def get_portfolio_tax_summary() -> dict[str, Any]:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Failed to fetch tax summary: {exc}",
+        ) from exc
+
+
+class WalkForwardRequest(BaseModel):
+    symbol: str = "RELIANCE.NS"
+    train_bars: int = 90
+    test_bars: int = 30
+
+
+@app.get("/api/v1/brokers/status")
+def get_brokers_status() -> dict[str, Any]:
+    """Return active broker adapter and Zerodha Kite Connect readiness."""
+    from src.brokers import KiteBrokerAdapter, get_active_broker
+
+    active = get_active_broker()
+    kite = KiteBrokerAdapter()
+    return {
+        "active_broker": active.broker_name,
+        "is_live": active.is_live,
+        "adapters": [
+            {"name": "PAPER_MATCHING_ENGINE", "is_live": False, "ready": True},
+            {
+                "name": kite.broker_name,
+                "is_live": kite.is_live,
+                "ready": bool(kite.api_key and kite.access_token),
+            },
+        ],
+    }
+
+
+@app.post("/api/v1/backtest/walk-forward")
+def post_walk_forward_backtest(req: WalkForwardRequest) -> dict[str, Any]:
+    """Run rolling in-sample optimization and out-of-sample walk-forward verification."""
+    import httpx
+
+    from src.backtesting.walk_forward import run_walk_forward_optimization
+
+    clean_sym = _clean_sym(req.symbol)
+    closes: list[float] = []
+    try:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{clean_sym}?interval=1d&range=1y"
+        with httpx.Client(timeout=8.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            resp = client.get(url)
+            if resp.status_code == 200:
+                res = resp.json().get("chart", {}).get("result", [])
+                if res:
+                    raw_c = res[0].get("indicators", {}).get("quote", [{}])[0].get("close", [])
+                    closes = [float(x) for x in raw_c if x is not None]
+    except Exception as exc:
+        logger.debug("Walk-forward Yahoo fetch skipped: %s", exc)
+
+    result = run_walk_forward_optimization(
+        closes=closes,
+        train_bars=req.train_bars,
+        test_bars=req.test_bars,
+    )
+    return {"symbol": clean_sym, "bars_used": len(closes), **result}
+
+
+@app.get("/api/v1/portfolio/eod-report")
+def get_portfolio_eod_report() -> dict[str, Any]:
+    """Return latest EOD report vs NIFTY 50 benchmark."""
+    try:
+        r = get_redis_client()
+        raw = r.get("alphatrader:eod:latest")
+        if raw:
+            data: dict[str, Any] = json.loads(raw)
+            return data
+        summary = get_portfolio_summary()
+        eq = float(summary.equity)
+        port_pct = round(((eq - 10000000.0) / 10000000.0) * 100, 2)
+        return {
+            "date": datetime.datetime.now(datetime.UTC).date().isoformat(),
+            "equity_inr": round(eq, 2),
+            "realized_pnl": round(float(summary.realized_pnl), 2),
+            "unrealized_pnl": round(float(summary.unrealized_pnl), 2),
+            "portfolio_return_pct": port_pct,
+            "nifty50_return_pct": 0.0,
+            "alpha_vs_nifty_pct": port_pct,
+            "status": "INTRADAY_LIVE_PREVIEW",
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Failed to compute EOD report: {exc}",
         ) from exc

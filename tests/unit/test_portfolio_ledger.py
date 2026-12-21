@@ -1230,6 +1230,7 @@ def test_server_error_branches(ledger: DoubleEntryLedger) -> None:
     """Verify server error handling when database query raises."""
     setup_portfolio_ledger(ledger, None)
     with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("src.mcp_servers.portfolio_ledger.server._get_projection", lambda: None)
         mp.setattr(ledger, "connect", MagicMock(side_effect=Exception("DB connection error")))
         s_err = get_portfolio_summary()
         assert s_err["status"] == "ERROR"
