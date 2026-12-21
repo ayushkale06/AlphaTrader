@@ -84,3 +84,7 @@ data/grafana/
 *.db
 *.sqlite3
 logs/*.log
+
+# Local generated project report documents
+docs/*.docx
+docs/*.pdf
