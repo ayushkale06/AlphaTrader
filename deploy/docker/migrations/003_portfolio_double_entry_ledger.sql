@@ -176,10 +176,9 @@ BEGIN
             FOR EACH STATEMENT EXECUTE FUNCTION prevent_ledger_modification();
 
         -- ---------------------------------------------------------------------
-        -- 8. Enforce No-Short Policy on Positions Table
+        -- 8. Allow Bidirectional Intraday Positions (LONG > 0, SHORT < 0)
         -- ---------------------------------------------------------------------
         ALTER TABLE positions DROP CONSTRAINT IF EXISTS check_no_short_inventory;
-        ALTER TABLE positions ADD CONSTRAINT check_no_short_inventory CHECK (quantity >= 0);
 
         -- ---------------------------------------------------------------------
         -- 9. Record Migration Completion

@@ -14,13 +14,20 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { OrderItem, PortfolioSummary, PositionItem, TaxSummary } from '../types';
+import type {
+  ConfluenceItem,
+  OrderItem,
+  PortfolioSummary,
+  PositionItem,
+  TaxSummary,
+} from '../types';
 import { Motion3DCard } from './Motion3DCard';
 
 interface PositionsViewProps {
   summary: PortfolioSummary | null;
   positions: PositionItem[];
   orders: OrderItem[];
+  confluenceList?: ConfluenceItem[];
   onQuickClosePosition: (symbol: string, qty: number) => void;
   onSelectSymbol: (sym: string) => void;
   onRefreshData: () => void;
@@ -39,6 +46,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
   summary,
   positions,
   orders,
+  confluenceList = [],
   onQuickClosePosition,
   onSelectSymbol,
   onRefreshData,
@@ -59,8 +67,18 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
       .catch(() => {});
   }, [orders.length]);
 
-  const openPositions = positions.filter((p) => parseFloat(p.quantity) > 0);
-  const unreal = parseFloat(summary?.unrealized_pnl || '0');
+  const openPositions = positions.filter((p) => parseFloat(p.quantity) !== 0);
+  const livePriceMap = new Map<string, number>();
+  for (const c of confluenceList) {
+    const p = parseFloat(c.price);
+    if (!Number.isNaN(p) && p > 0) livePriceMap.set(c.symbol, p);
+  }
+  const unreal = openPositions.reduce((acc, p) => {
+    const q = parseFloat(p.quantity);
+    const avg = parseFloat(p.average_entry_price);
+    const ltpVal = livePriceMap.get(p.symbol) ?? parseFloat(p.mark_price);
+    return acc + (ltpVal - avg) * q;
+  }, 0);
   const real = parseFloat(summary?.realized_pnl || '0');
   const drawdown = parseFloat(summary?.current_drawdown_pct || '0');
   const cash = parseFloat(summary?.cash || '10000000');
@@ -73,11 +91,18 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
     setBracketError(null);
   };
 
-  const saveBrackets = async (symbol: string) => {
+  const saveBrackets = async (symbol: string, qty: number) => {
     const sl = parseFloat(editSL);
     const tp = parseFloat(editTP);
-    if (Number.isNaN(sl) || Number.isNaN(tp) || sl <= 0 || tp <= sl) {
-      setBracketError('SL must be > 0 and below TP');
+    const isShort = qty < 0;
+    if (
+      Number.isNaN(sl) ||
+      Number.isNaN(tp) ||
+      sl <= 0 ||
+      tp <= 0 ||
+      (isShort ? sl <= tp : tp <= sl)
+    ) {
+      setBracketError(isShort ? 'Short requires SL > TP > 0' : 'Long requires TP > SL > 0');
       return;
     }
     setSavingBrackets(true);
@@ -169,7 +194,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
     const k = o.strategy_name || 'ManualOrder';
     stratCounts.set(k, (stratCounts.get(k) || 0) + 1);
   }
-  const stratList = [...stratCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const stratList = [...stratCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
 
   // Daily Activity / P&L Heatmap (by IST date)
   const dayMap = new Map<string, { buys: number; sells: number; notional: number }>();
@@ -311,7 +336,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
             <Receipt className="w-4 h-4 text-emerald-400" />
             Strategy &amp; Statutory Cost Breakdown
           </h3>
-          <div className="space-y-1.5 text-[11px] font-mono mb-3">
+          <div className="space-y-1 text-[11px] font-mono mb-2">
             {stratList.map(([name, cnt]) => (
               <div key={name} className="flex items-center justify-between gap-2">
                 <span className="text-slate-300 truncate">{name}</span>
@@ -405,34 +430,53 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
                 {openPositions.map((pos) => {
-                  const pnl = parseFloat(pos.unrealized_pnl);
                   const qty = parseFloat(pos.quantity);
-                  const ltp = parseFloat(pos.mark_price);
+                  const isShort = qty < 0;
+                  const avgEntry = parseFloat(pos.average_entry_price);
+                  const ltp = livePriceMap.get(pos.symbol) ?? parseFloat(pos.mark_price);
+                  const pnl = (ltp - avgEntry) * qty;
                   const sl = parseFloat(pos.trailing_stop_price || pos.stop_loss_price || '0');
                   const tp = parseFloat(pos.take_profit_price || '0');
-                  const hasRange = sl > 0 && tp > sl;
+                  const hasRange = isShort ? sl > 0 && tp > 0 && sl > tp : sl > 0 && tp > sl;
                   const pct = hasRange
-                    ? Math.max(0, Math.min(100, ((ltp - sl) / (tp - sl)) * 100))
+                    ? Math.max(
+                        0,
+                        Math.min(
+                          100,
+                          isShort ? ((sl - ltp) / (sl - tp)) * 100 : ((ltp - sl) / (tp - sl)) * 100,
+                        ),
+                      )
                     : 50;
                   const isEditing = editingSym === pos.symbol;
 
                   return (
                     <tr key={pos.symbol} className="hover:bg-slate-900/50 transition">
                       <td className="py-3 pr-3 font-sans font-bold text-slate-100">
-                        <button
-                          type="button"
-                          onClick={() => onSelectSymbol(pos.symbol)}
-                          className="hover:text-sky-400 transition"
-                        >
-                          {pos.symbol}
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onSelectSymbol(pos.symbol)}
+                            className="hover:text-sky-400 transition"
+                          >
+                            {pos.symbol}
+                          </button>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-mono ${
+                              qty < 0
+                                ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                                : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                            }`}
+                          >
+                            {qty < 0 ? 'SHORT' : 'LONG'}
+                          </span>
+                        </div>
                       </td>
                       <td className="py-3 px-3 text-right text-slate-200">{qty.toFixed(0)}</td>
                       <td className="py-3 px-3 text-right text-slate-300">
                         {fmtINR(pos.average_entry_price)}
                       </td>
                       <td className="py-3 px-3 text-right text-white font-semibold">
-                        {fmtINR(pos.mark_price)}
+                        {fmtINR(ltp)}
                       </td>
                       <td className="py-3 px-3 min-w-[210px]">
                         {isEditing ? (
@@ -456,7 +500,7 @@ export const PositionsView: React.FC<PositionsViewProps> = ({
                             <button
                               type="button"
                               disabled={savingBrackets}
-                              onClick={() => saveBrackets(pos.symbol)}
+                              onClick={() => saveBrackets(pos.symbol, qty)}
                               className="p-1 rounded bg-emerald-500 text-slate-950 hover:bg-emerald-400"
                               title="Save SL/TP"
                             >

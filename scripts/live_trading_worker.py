@@ -88,6 +88,7 @@ class LiveAutonomousPaperEngine:
         self._running = False
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._last_trade_ts: dict[str, float] = {}
+        self._scaled_out: set[str] = set()
         self._position_entry_ts: dict[str, float] = {}
         self._confluence_map: dict[str, dict[str, Any]] = {}
         self._news_cache: dict[str, tuple[float, bool, str]] = {}
@@ -138,9 +139,17 @@ class LiveAutonomousPaperEngine:
             prev_price = Decimal(str(existing_pos[1])) if existing_pos else price
             prev_realized = Decimal(str(existing_pos[2])) if existing_pos else Decimal("0")
 
-            if side == "SELL" and prev_qty < Decimal(qty):
+            if side == "SELL" and prev_qty > Decimal("0") and prev_qty < Decimal(qty):
                 logger.warning(
-                    "Blocked SELL %s qty=%d: insufficient inventory (held=%s)",
+                    "Blocked SELL %s qty=%d: exceeds open LONG inventory (held=%s)",
+                    symbol,
+                    qty,
+                    prev_qty,
+                )
+                return False
+            if side == "BUY" and prev_qty < Decimal("0") and Decimal(qty) > abs(prev_qty):
+                logger.warning(
+                    "Blocked BUY %s qty=%d: exceeds open SHORT inventory (held=%s)",
                     symbol,
                     qty,
                     prev_qty,
@@ -263,22 +272,43 @@ class LiveAutonomousPaperEngine:
                 ),
             )
 
-            # 3. Compute updated position
+            # 3. Compute updated position (supports both LONG > 0 and SHORT < 0)
+            is_opening = prev_qty == Decimal("0")
             if side == "BUY":
-                new_qty = prev_qty + Decimal(qty)
-                new_avg = (
-                    (prev_qty * prev_price + total_trade) / new_qty if new_qty > 0 else price
-                ).quantize(Decimal("0.01"))
-                trade_pnl = Decimal("0")
-                new_realized = prev_realized
+                if prev_qty >= Decimal("0"):
+                    new_qty = prev_qty + Decimal(qty)
+                    new_avg = (
+                        (prev_qty * prev_price + total_trade) / new_qty if new_qty > 0 else price
+                    ).quantize(Decimal("0.01"))
+                    trade_pnl = Decimal("0")
+                else:
+                    # Covering a SHORT position
+                    cover_qty = min(Decimal(qty), abs(prev_qty))
+                    trade_pnl = ((prev_price - price) * cover_qty).quantize(Decimal("0.01"))
+                    new_qty = prev_qty + Decimal(qty)
+                    new_avg = price if new_qty > 0 else prev_price
+                new_realized = prev_realized + trade_pnl
             else:
-                new_qty = prev_qty - Decimal(qty)
-                new_avg = prev_price
-                trade_pnl = ((price - prev_price) * Decimal(qty)).quantize(Decimal("0.01"))
+                if prev_qty <= Decimal("0"):
+                    # Opening or adding to a SHORT position
+                    new_qty = prev_qty - Decimal(qty)
+                    abs_new = abs(new_qty)
+                    new_avg = (
+                        (abs(prev_qty) * prev_price + total_trade) / abs_new
+                        if abs_new > 0
+                        else price
+                    ).quantize(Decimal("0.01"))
+                    trade_pnl = Decimal("0")
+                else:
+                    # Closing or reducing a LONG position
+                    sell_qty = min(Decimal(qty), prev_qty)
+                    trade_pnl = ((price - prev_price) * sell_qty).quantize(Decimal("0.01"))
+                    new_qty = prev_qty - Decimal(qty)
+                    new_avg = price if new_qty < 0 else prev_price
                 new_realized = prev_realized + trade_pnl
 
             mark_price = price
-            mkt_val = (new_qty * mark_price).quantize(Decimal("0.01"))
+            mkt_val = (abs(new_qty) * mark_price).quantize(Decimal("0.01"))
             unreal_pnl = ((mark_price - new_avg) * new_qty).quantize(Decimal("0.01"))
 
             cur.execute(
@@ -297,15 +327,15 @@ class LiveAutonomousPaperEngine:
                     unrealized_pnl = EXCLUDED.unrealized_pnl,
                     realized_pnl = EXCLUDED.realized_pnl,
                     stop_loss_price = CASE
-                        WHEN %s = 'BUY' THEN EXCLUDED.stop_loss_price
+                        WHEN %s THEN EXCLUDED.stop_loss_price
                         ELSE positions.stop_loss_price
                     END,
                     take_profit_price = CASE
-                        WHEN %s = 'BUY' THEN EXCLUDED.take_profit_price
+                        WHEN %s THEN EXCLUDED.take_profit_price
                         ELSE positions.take_profit_price
                     END,
                     trailing_stop_price = CASE
-                        WHEN %s = 'BUY' THEN EXCLUDED.trailing_stop_price
+                        WHEN %s THEN EXCLUDED.trailing_stop_price
                         ELSE positions.trailing_stop_price
                     END,
                     updated_at = EXCLUDED.updated_at;
@@ -322,9 +352,9 @@ class LiveAutonomousPaperEngine:
                     eff_sl,
                     eff_tp,
                     eff_sl,
-                    side,
-                    side,
-                    side,
+                    is_opening,
+                    is_opening,
+                    is_opening,
                 ),
             )
 
@@ -353,43 +383,43 @@ class LiveAutonomousPaperEngine:
             )
 
             if side == "BUY":
-                cur.execute(
-                    """
-                    INSERT INTO journal_postings (
-                        posting_id, entry_id, account_id, direction, amount, sequence_num
+                if prev_qty >= Decimal("0"):
+                    buy_inv = total_trade
+                else:
+                    cover_qty = min(Decimal(qty), abs(prev_qty))
+                    extra_qty = max(Decimal("0"), Decimal(qty) - abs(prev_qty))
+                    buy_inv = ((cover_qty * prev_price) + (extra_qty * price)).quantize(
+                        Decimal("0.01")
                     )
-                    VALUES
-                        (gen_random_uuid(), %s, %s, 'DEBIT', %s, 1),
-                        (gen_random_uuid(), %s, %s, 'DEBIT', %s, 2),
-                        (gen_random_uuid(), %s, %s, 'DEBIT', %s, 3),
-                        (gen_random_uuid(), %s, %s, 'DEBIT', %s, 4),
-                        (gen_random_uuid(), %s, %s, 'DEBIT', %s, 5),
-                        (gen_random_uuid(), %s, %s, 'CREDIT', %s, 6);
-                    """,
-                    (
-                        entry_id,
-                        inv_id,
-                        total_trade,
-                        entry_id,
-                        stt_id,
-                        stt,
-                        entry_id,
-                        ex_id,
-                        ex_fee,
-                        entry_id,
-                        gst_id,
-                        gst,
-                        entry_id,
-                        stamp_id,
-                        stamp,
-                        entry_id,
-                        cash_id,
-                        total_trade + total_fees,
-                    ),
-                )
+                postings = [
+                    (inv_id, "DEBIT", buy_inv),
+                    (stt_id, "DEBIT", stt),
+                    (ex_id, "DEBIT", ex_fee),
+                    (gst_id, "DEBIT", gst),
+                    (stamp_id, "DEBIT", stamp),
+                    (cash_id, "CREDIT", total_trade + total_fees),
+                ]
+                if trade_pnl > 0:
+                    postings.append((realized_pnl_id, "CREDIT", trade_pnl))
+                elif trade_pnl < 0:
+                    postings.append((realized_pnl_id, "DEBIT", abs(trade_pnl)))
+
+                for s_num, (a_id, d, a) in enumerate(postings, 1):
+                    cur.execute(
+                        """
+                        INSERT INTO journal_postings (
+                            posting_id, entry_id, account_id, direction, amount, sequence_num
+                        ) VALUES (gen_random_uuid(), %s, %s, %s, %s, %s);
+                        """,
+                        (entry_id, a_id, d, a, s_num),
+                    )
             else:
-                # SELL postings
-                cost_basis = (Decimal(qty) * prev_price).quantize(Decimal("0.01"))
+                # SELL postings: opening SHORT uses total_trade; closing LONG uses prev_price
+                cost_basis = (
+                    total_trade
+                    if prev_qty <= Decimal("0")
+                    else (Decimal(qty) * prev_price).quantize(Decimal("0.01"))
+                )
                 net_cash = total_trade - total_fees
                 postings = [
                     (cash_id, "DEBIT", net_cash),
@@ -570,14 +600,14 @@ class LiveAutonomousPaperEngine:
             logger.debug("External webhook dispatch skipped: %s", ex)
 
     def evaluate_bracket_exits(self, symbol: str, current_price: Decimal) -> bool:
-        """Evaluate stop-loss and take-profit triggers on open positions."""
+        """Evaluate stop-loss and take-profit triggers on open LONG and SHORT positions."""
         try:
             with psycopg.connect(self.pg_dsn) as conn, conn.cursor() as cur:
                 cur.execute(
                     """
                     SELECT quantity, average_entry_price, stop_loss_price,
                            take_profit_price, trailing_stop_price
-                    FROM positions WHERE symbol = %s AND quantity > 0;
+                    FROM positions WHERE symbol = %s AND quantity != 0;
                     """,
                     (symbol,),
                 )
@@ -586,7 +616,101 @@ class LiveAutonomousPaperEngine:
                     return False
 
                 qty = int(row[0])
+                abs_qty = abs(qty)
+                is_short = qty < 0
                 avg_entry = Decimal(str(row[1]))
+
+                if is_short:
+                    sl_price = Decimal(str(row[2])) if row[2] else (avg_entry * Decimal("1.015"))
+                    tp_price = Decimal(str(row[3])) if row[3] else (avg_entry * Decimal("0.965"))
+                    trail_sl = Decimal(str(row[4])) if row[4] else sl_price
+
+                    gain_ratio = (
+                        avg_entry / current_price if current_price > Decimal("0") else Decimal("1")
+                    )
+                    new_trail = (current_price * Decimal("1.015")).quantize(Decimal("0.05"))
+                    if gain_ratio >= Decimal("1.016"):
+                        profit_lock = (avg_entry * Decimal("0.991")).quantize(Decimal("0.05"))
+                        new_trail = min(new_trail, profit_lock)
+                    elif gain_ratio >= Decimal("1.008"):
+                        breakeven_lock = (avg_entry * Decimal("0.9975")).quantize(Decimal("0.05"))
+                        new_trail = min(new_trail, breakeven_lock)
+
+                    if new_trail < trail_sl:
+                        cur.execute(
+                            "UPDATE positions SET trailing_stop_price = %s WHERE symbol = %s;",
+                            (new_trail, symbol),
+                        )
+                        conn.commit()
+                        trail_sl = new_trail
+
+                    effective_sl = min(sl_price, trail_sl)
+                    if current_price >= effective_sl:
+                        logger.info(
+                            "SHORT STOP-LOSS TRIGGERED for %s @ %s (SL: %s)",
+                            symbol,
+                            current_price,
+                            effective_sl,
+                        )
+                        self.record_paper_trade(
+                            symbol=symbol,
+                            side="BUY",
+                            qty=abs_qty,
+                            price=current_price,
+                            strategy_name="BracketStopLossExecutor",
+                        )
+                        return True
+
+                    # Partial Profit Scale-Out at +1.5R (book 50%, move SL to breakeven)
+                    init_risk = max(abs(sl_price - avg_entry), avg_entry * Decimal("0.005"))
+                    if (
+                        abs_qty >= 20
+                        and symbol not in self._scaled_out
+                        and (avg_entry - current_price) >= (init_risk * Decimal("1.5"))
+                    ):
+                        half_qty = abs_qty // 2
+                        logger.info(
+                            "SHORT 1.5R SCALE-OUT for %s: covering %d/%d @ %s, moving SL to BE %s",
+                            symbol,
+                            half_qty,
+                            abs_qty,
+                            current_price,
+                            avg_entry,
+                        )
+                        if self.record_paper_trade(
+                            symbol=symbol,
+                            side="BUY",
+                            qty=half_qty,
+                            price=current_price,
+                            strategy_name="BracketScaleOut1_5R",
+                        ):
+                            self._scaled_out.add(symbol)
+                            cur.execute(
+                                "UPDATE positions SET stop_loss_price = %s, "
+                                "trailing_stop_price = %s WHERE symbol = %s;",
+                                (avg_entry, avg_entry, symbol),
+                            )
+                            conn.commit()
+                        return False
+
+                    if current_price <= tp_price:
+                        logger.info(
+                            "SHORT TAKE-PROFIT TRIGGERED for %s @ %s (TP: %s)",
+                            symbol,
+                            current_price,
+                            tp_price,
+                        )
+                        self.record_paper_trade(
+                            symbol=symbol,
+                            side="BUY",
+                            qty=abs_qty,
+                            price=current_price,
+                            strategy_name="BracketTakeProfitExecutor",
+                        )
+                        self._scaled_out.discard(symbol)
+                        return True
+                    return False
+
                 sl_price = Decimal(str(row[2])) if row[2] else (avg_entry * Decimal("0.985"))
                 tp_price = Decimal(str(row[3])) if row[3] else (avg_entry * Decimal("1.035"))
                 trail_sl = Decimal(str(row[4])) if row[4] else sl_price
@@ -627,6 +751,38 @@ class LiveAutonomousPaperEngine:
                     )
                     return True
 
+                # Partial Profit Scale-Out at +1.5R (book 50%, move SL to breakeven)
+                init_risk = max(abs(avg_entry - sl_price), avg_entry * Decimal("0.005"))
+                if (
+                    qty >= 20
+                    and symbol not in self._scaled_out
+                    and (current_price - avg_entry) >= (init_risk * Decimal("1.5"))
+                ):
+                    half_qty = qty // 2
+                    logger.info(
+                        "LONG 1.5R SCALE-OUT for %s: selling %d/%d @ %s, moving SL to BE %s",
+                        symbol,
+                        half_qty,
+                        qty,
+                        current_price,
+                        avg_entry,
+                    )
+                    if self.record_paper_trade(
+                        symbol=symbol,
+                        side="SELL",
+                        qty=half_qty,
+                        price=current_price,
+                        strategy_name="BracketScaleOut1_5R",
+                    ):
+                        self._scaled_out.add(symbol)
+                        cur.execute(
+                            "UPDATE positions SET stop_loss_price = %s, "
+                            "trailing_stop_price = %s WHERE symbol = %s;",
+                            (avg_entry, avg_entry, symbol),
+                        )
+                        conn.commit()
+                    return False
+
                 # Check Take-Profit Trigger
                 if current_price >= tp_price:
                     logger.info(
@@ -642,28 +798,34 @@ class LiveAutonomousPaperEngine:
                         price=current_price,
                         strategy_name="BracketTakeProfitExecutor",
                     )
+                    self._scaled_out.discard(symbol)
                     return True
         except Exception as e:
             logger.debug("Error checking bracket exits for %s: %s", symbol, e)
         return False
 
     def auto_square_off_intraday(self, symbol: str, current_price: Decimal) -> None:
-        """Square off open intraday MIS positions at 15:20 IST before market close."""
+        """Square off open intraday MIS positions (LONG or SHORT) at 15:20 IST."""
         try:
             with psycopg.connect(self.pg_dsn) as conn, conn.cursor() as cur:
                 cur.execute(
-                    "SELECT quantity FROM positions WHERE symbol = %s AND quantity > 0;",
+                    "SELECT quantity FROM positions WHERE symbol = %s AND quantity != 0;",
                     (symbol,),
                 )
                 row = cur.fetchone()
-                if row and int(row[0]) > 0:
-                    qty = int(row[0])
+                if row and int(row[0]) != 0:
+                    raw_qty = int(row[0])
+                    close_side = "SELL" if raw_qty > 0 else "BUY"
+                    qty = abs(raw_qty)
                     logger.info(
-                        "MIS AUTO-SQUARE-OFF: Closing %d shares of %s at 15:20 IST", qty, symbol
+                        "MIS AUTO-SQUARE-OFF: Closing %d shares (%s) of %s at 15:20 IST",
+                        qty,
+                        close_side,
+                        symbol,
                     )
                     self.record_paper_trade(
                         symbol=symbol,
-                        side="SELL",
+                        side=close_side,
                         qty=qty,
                         price=current_price,
                         strategy_name="IntradayMisAutoSquareOff",
@@ -672,10 +834,10 @@ class LiveAutonomousPaperEngine:
             logger.debug("Error during auto-square-off for %s: %s", symbol, e)
 
     def _get_open_positions_map(self) -> dict[str, int]:
-        """Return currently open long quantities keyed by symbol."""
+        """Return currently open LONG (>0) and SHORT (<0) quantities keyed by symbol."""
         try:
             with psycopg.connect(self.pg_dsn) as conn, conn.cursor() as cur:
-                cur.execute("SELECT symbol, quantity FROM positions WHERE quantity > 0;")
+                cur.execute("SELECT symbol, quantity FROM positions WHERE quantity != 0;")
                 return {str(row[0]): int(row[1]) for row in cur.fetchall()}
         except Exception as e:
             logger.debug("Failed to read open positions: %s", e)
@@ -727,9 +889,10 @@ class LiveAutonomousPaperEngine:
         price: Decimal,
         sl_price: Decimal,
         tp_price: Decimal,
+        is_short: bool = False,
     ) -> tuple[bool, Decimal | None, bool, float, float]:
         """Apply trader-entry ORB check and trader-timemachine bootstrap replay edge."""
-        # 1. Opening Range Breakout (first 3 bars of latest IST session)
+        # 1. Opening Range Breakout / Breakdown (first 3 bars of latest IST session)
         ist_tz = ZoneInfo("Asia/Kolkata")
         latest_day = candles[-1].open_time.astimezone(ist_tz).date()
         day_bars = [c for c in candles if c.open_time.astimezone(ist_tz).date() == latest_day]
@@ -742,7 +905,10 @@ class LiveAutonomousPaperEngine:
             or_mid = ((or_high + or_low) / Decimal("2")).quantize(Decimal("0.05"))
             avg_vol = sum(float(b.volume) for b in or_bars) / len(or_bars)
             last_vol = float(candles[-1].volume)
-            if price > or_high and (avg_vol <= 0 or last_vol >= avg_vol * 1.1):
+            vol_ok = avg_vol <= 0 or last_vol >= avg_vol * 1.1
+            if (not is_short and price > or_high and vol_ok) or (
+                is_short and price < or_low and vol_ok
+            ):
                 orb_breakout = True
 
         # 2. Fast 1,000-path intraday bootstrap replay (trader-timemachine methodology)
@@ -770,12 +936,20 @@ class LiveAutonomousPaperEngine:
             cur_p = entry_f
             for _ in range(horizon):
                 hi_r, lo_r, cl_r = rng.choice(returns)
-                if cur_p * lo_r <= sl_f:
-                    stop_hits += 1
-                    break
-                if cur_p * hi_r >= tp_f:
-                    target_hits += 1
-                    break
+                if is_short:
+                    if cur_p * hi_r >= sl_f:
+                        stop_hits += 1
+                        break
+                    if cur_p * lo_r <= tp_f:
+                        target_hits += 1
+                        break
+                else:
+                    if cur_p * lo_r <= sl_f:
+                        stop_hits += 1
+                        break
+                    if cur_p * hi_r >= tp_f:
+                        target_hits += 1
+                        break
                 cur_p *= cl_r
 
         p_target = round(target_hits / replays, 3)
@@ -813,6 +987,7 @@ class LiveAutonomousPaperEngine:
 
         decisions = [s.evaluate(latest_candle, indicators, tech_sig) for s in self.strategies]
         long_strats = [d.strategy_name for d in decisions if d.direction == Direction.LONG]
+        short_strats = [d.strategy_name for d in decisions if d.direction == Direction.SHORT]
         warmup = any(d.is_warmup for d in decisions)
 
         atr = indicators.get("atr_14") or (price * Decimal("0.012"))
@@ -820,6 +995,8 @@ class LiveAutonomousPaperEngine:
         tp_dist = sl_dist * Decimal("2.5")
         sl_price = (price - sl_dist).quantize(Decimal("0.05"))
         tp_price = (price + tp_dist).quantize(Decimal("0.05"))
+        short_sl = (price + sl_dist).quantize(Decimal("0.05"))
+        short_tp = max(Decimal("1.00"), (price - tp_dist).quantize(Decimal("0.05")))
 
         ema_9 = indicators.get("ema_9")
         ema_21 = indicators.get("ema_21")
@@ -881,15 +1058,52 @@ class LiveAutonomousPaperEngine:
             sl_dist = price - sl_price
             tp_price = (price + (sl_dist * Decimal("2.5"))).quantize(Decimal("0.05"))
 
+        # Bearish Short-Selling Confluence Gates (High-Conviction Low-Risk Shorting)
+        effective_short_strats = list(short_strats)
+        if (
+            ema_9 is not None
+            and ema_21 is not None
+            and ema_50 is not None
+            and ema_9 < ema_21
+            and price < ema_50
+            and float(adx or 0) >= 18.0
+        ):
+            effective_short_strats.append("bearish_ema_trend")
+        if (
+            macd_hist is not None
+            and macd_hist < Decimal("0")
+            and vwap is not None
+            and price <= vwap
+        ):
+            effective_short_strats.append("bearish_macd_vwap")
+        if tech_sig is not None and tech_sig.direction == Direction.SHORT and sig_conf >= 0.65:
+            effective_short_strats.append("bearish_signal_engine")
+
+        short_trend_ok = not warmup and (
+            (tech_sig is not None and tech_sig.regime == MarketRegime.TRENDING_DOWN)
+            or (
+                ema_9 is not None
+                and ema_21 is not None
+                and ema_50 is not None
+                and ema_9 < ema_21
+                and price < ema_50
+            )
+        )
+        short_confluence_ok = len(effective_short_strats) >= 2
+        short_momentum_ok = (28.0 <= rsi_val <= 58.0) or (
+            rsi_val >= 68.0 and latest_candle.close < latest_candle.open
+        )
+        short_candle_ok = latest_candle.close <= latest_candle.open
+        _, _, short_replay_ok, short_pt, short_ps = self._compute_orb_and_replay_edge(
+            candles, price, short_sl, short_tp, is_short=True
+        )
+
         # Determine high-conviction action & clear human-readable reason
         action = "HOLD"
         reason = "Waiting for all 6 precision gates"
         if warmup:
             action = "WARMUP"
             reason = "Warming up EMA(50) / ATR / RSI indicators"
-        elif not trend_ok:
-            action = "AVOID"
-            reason = f"Downtrend regime (ADX={float(adx or 0):.1f}, Close < EMA50)"
         elif not news_ok:
             action = "AVOID"
             reason = news_note
@@ -897,9 +1111,26 @@ class LiveAutonomousPaperEngine:
             action = "BUY_SIGNAL"
             orb_tag = " + ORB" if orb_breakout else ""
             reason = (
-                f"6/6 Gates Passed{orb_tag}: {len(long_strats)}/3 Strats | "
+                f"6/6 Long Gates Passed{orb_tag}: {len(long_strats)}/3 Strats | "
                 f"Conf {sig_conf:.0%} | Replay {p_target:.0%} vs {p_stop:.0%} | R:R 2.5:1"
             )
+        elif (
+            short_trend_ok
+            and short_confluence_ok
+            and short_momentum_ok
+            and short_candle_ok
+            and short_replay_ok
+        ):
+            action = "SHORT_SIGNAL"
+            sl_price = short_sl
+            tp_price = short_tp
+            reason = (
+                f"6/6 Short Gates Passed: {len(effective_short_strats)} Bearish Signals | "
+                f"Conf {sig_conf:.0%} | Replay {short_pt:.0%} vs {short_ps:.0%} | R:R 2.5:1"
+            )
+        elif not trend_ok:
+            action = "AVOID"
+            reason = f"Downtrend regime (ADX={float(adx or 0):.1f}, Close < EMA50)"
         elif (
             ema_9 is not None
             and ema_21 is not None
@@ -910,8 +1141,8 @@ class LiveAutonomousPaperEngine:
             reason = f"Bearish EMA(9)<EMA(21) cross with RSI {float(rsi_14):.1f}"
         else:
             reason = (
-                f"Regime {regime_val} | Strats {len(long_strats)}/3 | "
-                f"Replay {p_target:.0%}/{p_stop:.0%} | RSI {rsi_val:.1f}"
+                f"Regime {regime_val} | Long {len(long_strats)}/3 | Short {len(short_strats)}/3 | "
+                f"RSI {rsi_val:.1f}"
             )
 
         # Multi-timeframe trend alignment (5m, 15m, 1h) from 5d 5m candles
@@ -989,10 +1220,10 @@ class LiveAutonomousPaperEngine:
                     """
                     UPDATE positions
                     SET mark_price = %s,
-                        market_value = ROUND((quantity * %s)::numeric, 2),
+                        market_value = ROUND((ABS(quantity) * %s)::numeric, 2),
                         unrealized_pnl = ROUND(((%s - average_entry_price) * quantity)::numeric, 2),
                         updated_at = %s
-                    WHERE symbol = %s AND quantity > 0;
+                    WHERE symbol = %s AND quantity != 0;
                     """,
                     (
                         current_price,
@@ -1221,8 +1452,8 @@ class LiveAutonomousPaperEngine:
                     if not sym_candles:
                         continue
 
-                    # Always update live MTM valuation for any held position
-                    if open_positions.get(sym, 0) > 0:
+                    # Always update live MTM valuation for any held LONG or SHORT position
+                    if open_positions.get(sym, 0) != 0:
                         self.refresh_live_mtm(sym, price)
 
                     # Always evaluate live deterministic indicator & strategy confluence
@@ -1276,8 +1507,8 @@ class LiveAutonomousPaperEngine:
                     action = confluence["action"]
                     slippage_pct = Decimal("0.0004")
 
-                    # EXIT ON STRATEGY REVERSAL (only if held >= 3 mins)
-                    if held_qty > 0 and action == "EXIT_SIGNAL":
+                    # EXIT LONG ON STRATEGY REVERSAL / SHORT SIGNAL (only if held >= 3 mins)
+                    if held_qty > 0 and action in ("EXIT_SIGNAL", "SHORT_SIGNAL"):
                         entry_ts = self._position_entry_ts.get(sym, 0.0)
                         if (now_ts - entry_ts) >= 180.0:
                             exec_price = (price * (Decimal("1.0") - slippage_pct)).quantize(
@@ -1296,19 +1527,56 @@ class LiveAutonomousPaperEngine:
                                 open_positions.pop(sym, None)
                         continue
 
-                    # HIGH-CONVICTION BUY ENTRY (no duplicate open position, max 5 open)
-                    if held_qty == 0 and len(open_positions) < 5 and action == "BUY_SIGNAL":
+                    # COVER SHORT ON BULLISH REVERSAL (only if held >= 3 mins)
+                    if held_qty < 0 and action == "BUY_SIGNAL":
+                        entry_ts = self._position_entry_ts.get(sym, 0.0)
+                        if (now_ts - entry_ts) >= 180.0:
+                            exec_price = (price * (Decimal("1.0") + slippage_pct)).quantize(
+                                Decimal("0.05")
+                            )
+                            ok = self.record_paper_trade(
+                                symbol=sym,
+                                side="BUY",
+                                qty=abs(held_qty),
+                                price=exec_price,
+                                strategy_name="ConfluenceReversalExit",
+                                decision_reason=confluence["reason"],
+                            )
+                            if ok:
+                                self._last_trade_ts[sym] = now_ts
+                                open_positions.pop(sym, None)
+                        continue
+
+                    # HIGH-CONVICTION BUY OR SHORT ENTRY (no duplicate open position, max 5 open)
+                    if (
+                        held_qty == 0
+                        and len(open_positions) < 5
+                        and action in ("BUY_SIGNAL", "SHORT_SIGNAL")
+                    ):
                         from src.mcp_servers.risk_guardrail.sector_guard import (
                             check_sector_and_correlation,
                         )
 
+                        is_short_entry = action == "SHORT_SIGNAL"
+                        # Pre-trade volatility spike guard (skip illiquid >3.5% single-bar spikes)
+                        last_c = sym_candles[-1]
+                        if price > Decimal("0") and (
+                            (last_c.high - last_c.low) / price > Decimal("0.035")
+                        ):
+                            logger.info("Volatility spike guard skipped %s", sym)
+                            continue
                         sec_ok, sec_msg = check_sector_and_correlation(
                             sym,
                             list(open_positions.keys()),
                             self._returns_by_symbol,
                         )
                         if not sec_ok:
-                            logger.info("Sector/Corr guard blocked BUY %s: %s", sym, sec_msg)
+                            logger.info(
+                                "Sector/Corr guard blocked %s %s: %s",
+                                "SHORT" if is_short_entry else "BUY",
+                                sym,
+                                sec_msg,
+                            )
                             continue
 
                         atr_val = Decimal(str(confluence["atr_14"]))
@@ -1316,7 +1584,7 @@ class LiveAutonomousPaperEngine:
                         s_res = sizer.size_order(
                             close_price=price,
                             atr=atr_val,
-                            direction=Direction.LONG,
+                            direction=Direction.SHORT if is_short_entry else Direction.LONG,
                             win_rate=Decimal("0.65"),
                             payoff_ratio=Decimal("2.50"),
                         )
@@ -1325,22 +1593,32 @@ class LiveAutonomousPaperEngine:
                         kelly_qty = int((Decimal("10000000.00") * capped_weight) / price)
                         sl_p = Decimal(str(confluence["suggested_sl"]))
                         tp_p = Decimal(str(confluence["suggested_tp"]))
-                        risk_per_share = max(price - sl_p, price * Decimal("0.005"))
+                        risk_per_share = max(abs(price - sl_p), price * Decimal("0.005"))
                         budget_qty = int(Decimal("100000.00") / risk_per_share)
                         qty = max(10, min(kelly_qty, budget_qty, 150))
 
-                        exec_price = (price * (Decimal("1.0") + slippage_pct)).quantize(
-                            Decimal("0.05")
-                        )
+                        exec_price = (
+                            price
+                            * (
+                                Decimal("1.0") - slippage_pct
+                                if is_short_entry
+                                else Decimal("1.0") + slippage_pct
+                            )
+                        ).quantize(Decimal("0.05"))
+                        entry_side = "SELL" if is_short_entry else "BUY"
                         primary_strat = (
-                            confluence["strategies_long"][0]
-                            if confluence["strategies_long"]
-                            else "MultiStrategyConfluence"
+                            "BearishShortConfluence"
+                            if is_short_entry
+                            else (
+                                confluence["strategies_long"][0]
+                                if confluence["strategies_long"]
+                                else "MultiStrategyConfluence"
+                            )
                         )
 
                         ok = self.record_paper_trade(
                             symbol=sym,
-                            side="BUY",
+                            side=entry_side,
                             qty=qty,
                             price=exec_price,
                             strategy_name=primary_strat,
@@ -1355,15 +1633,15 @@ class LiveAutonomousPaperEngine:
                                 manage_price_alerts(
                                     action="add",
                                     symbol=sym,
-                                    above=float(tp_p),
-                                    below=float(sl_p),
+                                    above=float(sl_p if is_short_entry else tp_p),
+                                    below=float(tp_p if is_short_entry else sl_p),
                                 )
                             except Exception:
                                 pass
                         if ok:
                             self._last_trade_ts[sym] = now_ts
                             self._position_entry_ts[sym] = now_ts
-                            open_positions[sym] = qty
+                            open_positions[sym] = -qty if is_short_entry else qty
 
                 self._sync_portfolio_meta()
                 await self._maybe_dispatch_eod_report()

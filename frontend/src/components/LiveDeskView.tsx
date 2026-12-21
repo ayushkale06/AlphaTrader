@@ -103,7 +103,7 @@ export const LiveDeskView: React.FC<LiveDeskViewProps> = ({
   const prevPriceRef = useRef<number>(0);
 
   const activePosition = positions.find(
-    (p) => p.symbol === selectedSymbol && parseFloat(p.quantity) > 0,
+    (p) => p.symbol === selectedSymbol && parseFloat(p.quantity) !== 0,
   );
   const currentPrice = quote ? parseFloat(quote.last_price) : 0;
 
@@ -224,7 +224,7 @@ export const LiveDeskView: React.FC<LiveDeskViewProps> = ({
             confluenceList.map((item) => {
               const isSelected = item.symbol === selectedSymbol;
               const isPos = positions.some(
-                (p) => p.symbol === item.symbol && parseFloat(p.quantity) > 0,
+                (p) => p.symbol === item.symbol && parseFloat(p.quantity) !== 0,
               );
               const badgeCls = ACTION_BADGE[item.action] || ACTION_BADGE.HOLD;
               const up = item.change_pct >= 0;

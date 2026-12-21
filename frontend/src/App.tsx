@@ -494,10 +494,11 @@ export default function App() {
   };
 
   const quickClosePosition = async (symbol: string, qty: number) => {
+    const closeSide = qty < 0 ? 'BUY' : 'SELL';
     await fetch('/api/v1/orders/paper/execute', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol, side: 'SELL', quantity: Math.round(qty) }),
+      body: JSON.stringify({ symbol, side: closeSide, quantity: Math.abs(Math.round(qty)) }),
     });
     fetchCoreData(selectedSymbol);
     fetchRiskAndLedger();
@@ -599,7 +600,7 @@ export default function App() {
               title="Click to inspect active positions"
             >
               <span className="text-slate-400 mr-1.5">
-                {positions?.items?.filter((p) => parseFloat(p.quantity) > 0).length || 0} Open •
+                {positions?.items?.filter((p) => parseFloat(p.quantity) !== 0).length || 0} Open •
                 P&amp;L
               </span>
               <span className={`font-bold ${totalPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
@@ -818,6 +819,7 @@ export default function App() {
               summary={summary}
               positions={positions?.items || []}
               orders={orders?.items || []}
+              confluenceList={confluenceList}
               onQuickClosePosition={quickClosePosition}
               onSelectSymbol={(sym) => {
                 handleSelectSymbol(sym);

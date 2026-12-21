@@ -102,7 +102,7 @@ export const StrategyLabView: React.FC<StrategyLabViewProps> = ({
               Real-time deterministic evaluation across EMA Trend, RSI+BB Reversion, and Volatility Breakout
             </p>
           </div>
-          <span className="text-[11px] font-mono text-slate-400">2.2:1 R:R Enforced</span>
+          <span className="text-[11px] font-mono text-slate-400">2.5:1 R:R Enforced</span>
         </div>
 
         <div className="overflow-x-auto">
